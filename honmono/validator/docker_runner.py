@@ -21,7 +21,7 @@ class ValidatorImageConfig:
     container_name: str = DEFAULT_CONTAINER_NAME
     env_file: Path = Path("/opt/honmono-validator/.env")
     data_dir: Path = Path("/var/lib/honmono")
-    wallet_dir: Path = Path("/var/lib/honmono/wallets")
+    wallet_dir: Path = Path("/opt/honmono-validator/wallets")
     metrics_bind: str = "127.0.0.1:9108:9108"
     memory: str = ""
     cpus: str = ""
@@ -44,7 +44,19 @@ class ValidatorImageConfig:
         return DEFAULT_GPU_IMAGE if self.gpu else DEFAULT_CPU_IMAGE
 
 
+def _validate_wallet_isolation(cfg: ValidatorImageConfig) -> None:
+    """Refuse mounting wallet_dir inside read-write data_dir (F4)."""
+    data_resolved = Path(cfg.data_dir).expanduser().resolve()
+    wallet_resolved = Path(cfg.wallet_dir).expanduser().resolve()
+    if wallet_resolved == data_resolved or data_resolved in wallet_resolved.parents:
+        raise ValueError(
+            f"wallet_dir ({wallet_resolved}) must be outside read-write data_dir "
+            f"({data_resolved}) so /wallets:ro stays genuinely read-only (F4)"
+        )
+
+
 def _common_docker_flags(cfg: ValidatorImageConfig) -> list[str]:
+    _validate_wallet_isolation(cfg)
     cmd: list[str] = [
         "--read-only",
         "--cap-drop=ALL",

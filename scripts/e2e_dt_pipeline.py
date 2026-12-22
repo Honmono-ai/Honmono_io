@@ -24,6 +24,11 @@ def main() -> int:
     parser.add_argument("--backbone", default="doc_forensic")
     parser.add_argument("--steps", type=int, default=8)
     parser.add_argument("--size", type=int, default=128)
+    parser.add_argument(
+        "--clean",
+        action="store_true",
+        help="Explicitly delete an existing --store directory before running",
+    )
     args = parser.parse_args()
 
     os.environ["HONMONO_DATA_ROOT"] = str(args.data_root)
@@ -48,6 +53,12 @@ def main() -> int:
         return 2
 
     if args.store.exists():
+        if not args.clean:
+            print(
+                f"ERROR: --store {args.store} already exists; pass --clean to overwrite it",
+                file=sys.stderr,
+            )
+            return 2
         import shutil
 
         shutil.rmtree(args.store)

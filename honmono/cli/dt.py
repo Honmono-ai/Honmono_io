@@ -376,80 +376,93 @@ def _datasets_pull(args: argparse.Namespace) -> int:
 
 
 def _simulate(args: argparse.Namespace) -> int:
+    import os
+
     from honmono.dt.data import synthetic_task_batches
     from honmono.dt.miner_loop import run_miner_window
     from honmono.dt.store import FileStore
     from honmono.dt.validator_loop import run_validator_window
     from honmono.dt.windows import WindowConfig
 
-    lane = Lane.parse(args.lane)
-    device = resolve_device(args.device)
-    store = FileStore(args.root)
+    # Offline simulation must NEVER report to a live API server or require multi-validator quorum.
+    saved_env = {
+        k: os.environ.pop(k, None)
+        for k in ("HONMONO_API_URL", "HONMONO_REPORT_URL", "HONMONO_DT_HF_REPO", "HONMONO_DT_HF_TOKEN")
+    }
     try:
-        store.get_global(lane.value)
-    except FileNotFoundError:
-        seed_dir = args.root / "_seed_global"
-        init_global(lane, seed_dir, seed=args.seed)
-        store.put_global(lane.value, 0, seed_dir)
+        lane = Lane.parse(args.lane)
+        device = resolve_device(args.device)
+        store = FileStore(args.root)
+        try:
+            store.get_global(lane.value)
+        except FileNotFoundError:
+            seed_dir = args.root / "_seed_global"
+            init_global(lane, seed_dir, seed=args.seed)
+            store.put_global(lane.value, 0, seed_dir)
 
-    cfg = WindowConfig(window_blocks=20, put_blocks=10, update_blocks=0, reveal_blocks=0)
-    holdout_seed = args.seed + 99
-    holdout = synthetic_task_batches(
-        lane, seed=holdout_seed, n=4, batch=4, size=64, signal_strength=0.9,
-    )
-    from honmono.dt.train_local import synthetic_batches as noise_batches_fn
+        cfg = WindowConfig(window_blocks=20, put_blocks=10, update_blocks=0, reveal_blocks=0)
+        holdout_seed = args.seed + 99
+        holdout = synthetic_task_batches(
+            lane, seed=holdout_seed, n=4, batch=4, size=64, signal_strength=0.9,
+        )
+        from honmono.dt.train_local import synthetic_batches as noise_batches_fn
 
-    peers_path = args.root / "peers.json"
-    n_miners = max(1, int(args.miners))
-    reports = []
-    for w in range(int(args.windows)):
-        put_block = w * cfg.window_blocks
-        for i in range(n_miners):
-            if i == 0:
-                batches = synthetic_task_batches(
-                    lane, seed=holdout_seed, n=4, batch=4, size=64, signal_strength=0.9,
+        peers_path = args.root / "peers.json"
+        n_miners = max(1, int(args.miners))
+        reports = []
+        for w in range(int(args.windows)):
+            put_block = w * cfg.window_blocks
+            for i in range(n_miners):
+                if i == 0:
+                    batches = synthetic_task_batches(
+                        lane, seed=holdout_seed, n=4, batch=4, size=64, signal_strength=0.9,
+                    )
+                    steps, lr = int(args.steps), 1e-2
+                else:
+                    batches = noise_batches_fn(lane, n=4, batch=4, size=64, seed=7 + i)
+                    steps, lr = max(1, int(args.steps) // 10), 1e-5
+                reports.append(
+                    run_miner_window(
+                        store=store,
+                        lane=lane,
+                        hotkey=f"miner-{i}",
+                        uid=i,
+                        block=put_block,
+                        window_cfg=cfg,
+                        steps=steps,
+                        device=device,
+                        lr=lr,
+                        batches=batches,
+                    )
                 )
-                steps, lr = int(args.steps), 1e-2
-            else:
-                batches = noise_batches_fn(lane, n=4, batch=4, size=64, seed=7 + i)
-                steps, lr = max(1, int(args.steps) // 10), 1e-5
+            sync_block = w * cfg.window_blocks + cfg.put_blocks
             reports.append(
-                run_miner_window(
+                run_validator_window(
                     store=store,
                     lane=lane,
-                    hotkey=f"miner-{i}",
-                    uid=i,
-                    block=put_block,
+                    block=sync_block,
                     window_cfg=cfg,
-                    steps=steps,
+                    peers_path=peers_path,
+                    holdout_batches=holdout,
                     device=device,
-                    lr=lr,
-                    batches=batches,
+                    merge_quorum=1,
                 )
             )
-        sync_block = w * cfg.window_blocks + cfg.put_blocks
-        reports.append(
-            run_validator_window(
-                store=store,
-                lane=lane,
-                block=sync_block,
-                window_cfg=cfg,
-                peers_path=peers_path,
-                holdout_batches=holdout,
-                device=device,
-            )
-        )
 
-    latest = load_global(store.get_global(lane.value))
-    emit({
-        "lane": lane.value,
-        "windows": int(args.windows),
-        "miners": n_miners,
-        "latest_round": latest.round_index,
-        "latest_digest": latest.digest,
-        "reports": reports,
-    })
-    return 0
+        latest = load_global(store.get_global(lane.value))
+        emit({
+            "lane": lane.value,
+            "windows": int(args.windows),
+            "miners": n_miners,
+            "latest_round": latest.round_index,
+            "latest_digest": latest.digest,
+            "reports": reports,
+        })
+        return 0
+    finally:
+        for k, v in saved_env.items():
+            if v is not None:
+                os.environ[k] = v
 
 
 def _miner_window(args: argparse.Namespace) -> int:

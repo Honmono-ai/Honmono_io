@@ -45,6 +45,7 @@ from honmono.dt.constants import (
     DT_SCORE_DECIMALS,
     DT_SYNC_SAMPLE_KEYS,
     GLOBAL_WEIGHTS,
+    scoring_params_digest,
 )
 from honmono.dt.gauntlet import (
     PeerState,
@@ -167,21 +168,26 @@ def _collect_peer_receipts(
     validator_permits: set[str] | None = None,
 ) -> list[MergeReceipt]:
     # D12: Pull signed receipts from honmono-api first (no shared HF write token needed).
-    with contextlib.suppress(Exception):
+    try:
         from honmono.dt.report_api import pull_dt_receipts
 
         for item in pull_dt_receipts(lane, round_index, window=window):
             prop = str(item.get("proposer") or (item.get("receipt") or {}).get("proposer") or "")
             if prop:
                 store.put_receipt(lane, round_index, prop, item)
-    with contextlib.suppress(Exception):
+    except Exception as exc:  # noqa: BLE001
+        log.warning("pull_dt_receipts failed lane=%s r%s: %s", lane, round_index, exc)
+    try:
         from honmono.dt.hf_store import maybe_hf_store
 
         hf = maybe_hf_store(store)
         if hf is not None:
             hf.pull_receipts(lane, round_index)
+    except Exception as exc:  # noqa: BLE001
+        log.warning("hf pull_receipts failed lane=%s r%s: %s", lane, round_index, exc)
     want_lane = str(lane).strip().lower()
     want_parent = str(expected_parent_digest or "").strip().lower()
+    local_params = scoring_params_digest()
     out: list[MergeReceipt] = []
     for raw in store.list_receipts(lane, round_index):
         try:
@@ -189,7 +195,7 @@ def _collect_peer_receipts(
             receipt = MergeReceipt.from_dict(inner)
         except Exception:  # noqa: BLE001
             continue
-        # Strictly bind peer receipt to THIS lane, round, window, and parent θ.
+        # Strictly bind peer receipt to THIS lane, round, window, parent θ, and scoring params (F16).
         if receipt.lane.strip().lower() != want_lane:
             continue
         if int(receipt.round_index) != int(round_index):
@@ -197,6 +203,14 @@ def _collect_peer_receipts(
         if window is not None and int(receipt.window) != int(window):
             continue
         if want_parent and receipt.parent_digest.strip().lower() != want_parent:
+            continue
+        if receipt.params_digest and receipt.params_digest.strip().lower() != local_params:
+            log.warning(
+                "ignoring peer receipt from %s with mismatched params_digest=%s (local=%s) (F16)",
+                receipt.proposer[:12],
+                receipt.params_digest[:12],
+                local_params[:12],
+            )
             continue
         # Key permits & self-exclusion strictly on the signed receipt.proposer (not outer envelope).
         signed_proposer = receipt.proposer.strip()
@@ -330,26 +344,31 @@ def _apply_final_peers(
     malformed_registered: list[str],
     power: float,
     target_round: int,
+    delivered_hotkeys: set[str] | None = None,
 ) -> tuple[dict[str, PeerState], dict[str, float]]:
-    """Apply slashes and OpenSkill/MA rating updates ONCE per finalized window (V6)."""
+    """Apply slashes and rating updates ONCE per finalized window (V6/F7).
+
+    F7: Every valid on-time miner in ``delivered_hotkeys`` counts as active (never punished
+    as absent just for ranking outside the top 10), and genuinely absent peers are charged
+    exactly ONE missed window per finalized window.
+    """
     peers: dict[str, PeerState] = load_peers(peers_file) if peers_file.is_file() else {}
     for hk in malformed_registered:
         peer = peers.get(hk) or PeerState(hotkey=hk)
         apply_slashes(peer, bad_sync=True)
         peers[hk] = peer
-    for hk in active_scores:
+    active = set(active_scores) | set(delivered_hotkeys or ())
+    for hk in active:
         peer = peers.get(hk) or PeerState(hotkey=hk)
         if float(sync_scores.get(hk, 1.0)) < 0.5:
             apply_slashes(peer, bad_sync=True)
+        peer.last_active_round = int(target_round)
         peers[hk] = peer
-    active = set(active_scores)
     for hk, peer in list(peers.items()):
         if hk in active:
             continue
-        inactive = 1
-        if peer.last_active_round >= 0:
-            inactive = max(1, int(target_round) - int(peer.last_active_round))
-        apply_slashes(peer, missed_put=True, inactive_windows=min(inactive, 8))
+        # F7: Charge each missed window ONCE (0.75 participation, 0.95 mu per missed window).
+        apply_slashes(peer, missed_put=False, inactive_windows=1)
     shares = gauntlet_payout(
         peers,
         active_scores,
@@ -372,26 +391,25 @@ def _preview_shares(
     malformed_registered: list[str],
     power: float,
     target_round: int,
+    delivered_hotkeys: set[str] | None = None,
 ) -> dict[str, float]:
-    """Compute payout shares on an in-memory copy of peers without mutating disk (V6)."""
+    """Compute payout shares on an in-memory copy of peers without mutating disk (V6/F7)."""
     peers: dict[str, PeerState] = load_peers(peers_file) if peers_file.is_file() else {}
     for hk in malformed_registered:
         peer = peers.get(hk) or PeerState(hotkey=hk)
         apply_slashes(peer, bad_sync=True)
         peers[hk] = peer
-    for hk in active_scores:
+    active = set(active_scores) | set(delivered_hotkeys or ())
+    for hk in active:
         peer = peers.get(hk) or PeerState(hotkey=hk)
         if float(sync_scores.get(hk, 1.0)) < 0.5:
             apply_slashes(peer, bad_sync=True)
+        peer.last_active_round = int(target_round)
         peers[hk] = peer
-    active = set(active_scores)
     for hk, peer in list(peers.items()):
         if hk in active:
             continue
-        inactive = 1
-        if peer.last_active_round >= 0:
-            inactive = max(1, int(target_round) - int(peer.last_active_round))
-        apply_slashes(peer, missed_put=True, inactive_windows=min(inactive, 8))
+        apply_slashes(peer, missed_put=False, inactive_windows=1)
     return gauntlet_payout(
         peers,
         active_scores,
@@ -526,6 +544,8 @@ def run_validator_window(
 
     # --- Phase A: Collect & verify committed updates (runs ONCE per window) ---
     committed_entries: dict[str, Any] | None = None
+    download_failed: list[str] = []
+    digest_mismatch: list[str] = []
     try:
         from honmono.dt.hf_store import maybe_hf_store
 
@@ -565,16 +585,20 @@ def run_validator_window(
                             expected_weights_bytes=expected_upd_bytes,
                         )
                     except Exception:  # noqa: BLE001
+                        download_failed.append(hk)
                         continue
                 local = store._update_dir(lane.value, target_round, hk)  # noqa: SLF001
                 if not Path(local).is_dir():
+                    download_failed.append(hk)
                     continue
                 # Recompute digest over weights + canonical manifest (V1); never trust miner digest file.
                 try:
                     got = compute_update_digest(Path(local), require_manifest=True)
                 except Exception:  # noqa: BLE001
+                    digest_mismatch.append(hk)
                     continue
                 if not dt_entry.matches_digest(got):
+                    digest_mismatch.append(hk)
                     continue
                 committed_entries[hk] = dt_entry
         elif hf is not None:
@@ -692,11 +716,43 @@ def run_validator_window(
         scores = [s for s in scores if s.hotkey in keep_reg]
         scored_pairs = [(hk, u) for hk, u in scored_pairs if hk in keep_reg]
 
-    # V9: Anti-copy against current window AND earlier stalled windows of the same round.
-    prior_digests, prior_proj_lists = store.get_prior_round_sketches(
+    # F11: Check allowlist BEFORE copy & coldkey filters so an unapproved outsider can
+    # NEVER knock out an approved miner by submitting a slightly higher-scoring near-copy.
+    from honmono.dt.allowlist import resolve_allowlist
+
+    allowlist = resolve_allowlist()
+    allowlist_locked = allowlist.mode == "allow" and not allowlist.hotkeys
+    score_map, allow_blocked = allowlist.filter_scores(score_map)
+    if allow_blocked:
+        allow_blocked_set = set(allow_blocked)
+        for hk in allow_blocked:
+            sync_scores.pop(hk, None)
+            poc_scores.pop(hk, None)
+        scores = [s for s in scores if s.hotkey not in allow_blocked_set]
+        scored_pairs = [(hk, u) for hk, u in scored_pairs if hk not in allow_blocked_set]
+
+    # V9/F3: Anti-copy against current window, other miners' earlier stalled windows of the
+    # same round (NEVER a miner's own stalled-round updates), and last round's winners.
+    prior_entries_raw = store.get_prior_round_sketches_by_hotkey(
         lane.value, target_round, before_window=widx,
     )
-    prior_projs = [torch.tensor(p, dtype=torch.float32) for p in prior_proj_lists]
+    prior_entries = [
+        (
+            p_hk,
+            p_dig,
+            torch.tensor(p_vec, dtype=torch.float32) if p_vec else None,
+        )
+        for p_hk, p_dig, p_vec in prior_entries_raw
+    ]
+    prev_winners_raw = store.get_prev_round_winner_sketches(lane.value, target_round)
+    prev_winners = [
+        (
+            w_hk,
+            w_dig,
+            torch.tensor(w_vec, dtype=torch.float32) if w_vec else None,
+        )
+        for w_hk, w_dig, w_vec in prev_winners_raw
+    ]
     # F4/V9: Synced updates always rank ahead of stale-parent updates during anti-copy so a
     # stale-parent submission can never evict an honest synced miner.
     dup_rank_scores = {
@@ -707,8 +763,8 @@ def run_validator_window(
         [u for _, u in scored_pairs],
         score_by_hotkey=dup_rank_scores,
         hotkeys=[hk for hk, _ in scored_pairs],
-        prior_digests=prior_digests,
-        prior_projections=prior_projs,
+        prior_entries=prior_entries,
+        prev_round_winners=prev_winners,
     )
     copy_blocked_set = set(copy_blocked)
     if copy_blocked:
@@ -720,22 +776,22 @@ def run_validator_window(
         scored_pairs = [(hk, u) for hk, u in scored_pairs if hk not in copy_blocked_set]
     del kept_updates
 
-    # Save sketches of revealed updates for this window so a stalled round cannot be copied next window.
+    # F3: Save sketches WITH hotkey attribution so stalled rounds never block a miner's own work.
     if dup_meta.get("digests") or dup_meta.get("projections"):
         with contextlib.suppress(Exception):
             store.put_round_sketches(
                 lane.value,
                 target_round,
                 widx,
-                digests=list((dup_meta.get("digests") or {}).values()),
-                projections=[
-                    v.detach().cpu().float().tolist()
-                    for v in (dup_meta.get("projections") or {}).values()
-                ],
+                digests={str(k): str(v) for k, v in (dup_meta.get("digests") or {}).items()},
+                projections={
+                    str(k): v.detach().cpu().float().tolist()
+                    for k, v in (dup_meta.get("projections") or {}).items()
+                },
             )
 
     # Anti-Sybil: one paying hotkey per coldkey (best score wins).
-    ranked_hk = sorted(score_map, key=lambda h: float(score_map[h]), reverse=True)
+    ranked_hk = sorted(score_map, key=lambda h: (-float(score_map[h]), h))
     kept_hk, sybil_blocked = filter_one_per_coldkey(
         ranked_hk, coldkey_by_hotkey=coldkeys,
     )
@@ -748,11 +804,6 @@ def run_validator_window(
         scores = [s for s in scores if s.hotkey in keep_set]
         scored_pairs = [(hk, u) for hk, u in scored_pairs if hk in keep_set]
 
-    from honmono.dt.allowlist import resolve_allowlist
-
-    allowlist = resolve_allowlist()
-    allowlist_locked = allowlist.mode == "allow" and not allowlist.hotkeys
-    score_map, allow_blocked = allowlist.filter_scores(score_map)
     blocked = (
         list(allow_blocked)
         + list(copy_blocked)
@@ -760,10 +811,8 @@ def run_validator_window(
         + list(malformed)
         + list(unreg_blocked)
     )
-    if blocked:
-        for hk in blocked:
-            sync_scores.pop(hk, None)
-            poc_scores.pop(hk, None)
+    # F7: Every valid, admitted, on-time miner counts as delivered (even outside top 10).
+    delivered_hotkeys = sorted(score_map.keys())
 
     # Preview shares without mutating peers_path yet (V6: peers saved ONCE when window finalizes).
     preview_shares = _preview_shares(
@@ -774,6 +823,7 @@ def run_validator_window(
         malformed_registered=malformed_registered,
         power=power,
         target_round=target_round,
+        delivered_hotkeys=set(delivered_hotkeys),
     )
     paid = {hk for hk, share in preview_shares.items() if float(share) > 0.0}
 
@@ -783,9 +833,69 @@ def run_validator_window(
     scored_hotkeys = [hk for hk, _ in scored_pairs]
     scored_updates = [u for _, u in scored_pairs]
     update_digests = {hk: tensors_digest(u.tensors) for hk, u in scored_pairs}
+    # F1: Only advertise updates that passed local admission filters in available_updates.
+    available_digests = dict(update_digests)
     rounded_scores = {
         hk: round(float(val), int(DT_SCORE_DECIMALS)) for hk, val in score_map.items()
     }
+
+    # F15: Per-miner outcome reasons so miners can always see why they were or weren't paid.
+    miner_outcomes: dict[str, dict[str, Any]] = {}
+    for hk in download_failed:
+        miner_outcomes[hk] = {
+            "status": "download_failed",
+            "reason": "update file not downloadable",
+        }
+    for hk in digest_mismatch:
+        miner_outcomes[hk] = {
+            "status": "digest_mismatch",
+            "reason": "update did not match on-chain commitment",
+        }
+    for hk in malformed:
+        miner_outcomes[hk] = {
+            "status": "malformed",
+            "reason": "invalid weights or manifest",
+        }
+    for hk in unreg_blocked:
+        miner_outcomes[hk] = {
+            "status": "blocked_unregistered",
+            "reason": "hotkey not on metagraph",
+        }
+    for hk in allow_blocked:
+        miner_outcomes[hk] = {
+            "status": "blocked_allowlist",
+            "reason": "hotkey not on approved allowlist",
+        }
+    for hk in copy_blocked:
+        miner_outcomes[hk] = {
+            "status": "blocked_copy",
+            "reason": "flagged as near-duplicate update",
+        }
+    for hk in sybil_blocked:
+        miner_outcomes[hk] = {
+            "status": "blocked_coldkey",
+            "reason": "another hotkey of same coldkey scored higher",
+        }
+    for hk, sc in score_map.items():
+        rounded_sc = round(float(sc), int(DT_SCORE_DECIMALS))
+        if hk in paid:
+            miner_outcomes[hk] = {
+                "status": "paid",
+                "score": rounded_sc,
+                "reason": "top-K positive contributor",
+            }
+        elif float(sc) <= 0.0:
+            miner_outcomes[hk] = {
+                "status": "non_positive_score",
+                "score": rounded_sc,
+                "reason": "did not improve holdout",
+            }
+        else:
+            miner_outcomes[hk] = {
+                "status": "outside_top_k",
+                "score": rounded_sc,
+                "reason": "valid on-time update outside paid top-K",
+            }
 
     with tempfile.TemporaryDirectory(prefix="honmono-dt-val-") as tmp:
         agg_out = Path(tmp) / "next"
@@ -844,6 +954,9 @@ def run_validator_window(
             "copy_blocked": list(copy_blocked),
             "sybil_blocked": list(sybil_blocked),
             "malformed": list(malformed),
+            "download_failed": list(download_failed),
+            "digest_mismatch": list(digest_mismatch),
+            "miner_outcomes": miner_outcomes,
             "architecture": str(
                 (global_state.meta or {}).get("architecture")
                 or os.environ.get("HONMONO_DT_BACKBONE")
@@ -861,6 +974,7 @@ def run_validator_window(
                 malformed_registered=malformed_registered,
                 power=power,
                 target_round=target_round,
+                delivered_hotkeys=set(delivered_hotkeys),
             )
             dg1 = _encode_global_announcement(
                 store, lane, round_index, global_state.digest,
@@ -934,6 +1048,7 @@ def run_validator_window(
                 available_updates=receipt.available_updates,
                 raw_scores=receipt.raw_scores,
                 update_repos=receipt.update_repos,
+                params_digest=receipt.params_digest,
             )
 
         store.put_pending_global(lane.value, candidate.round_index, agg_out)
@@ -951,6 +1066,9 @@ def run_validator_window(
             "poc_scores": poc_scores,
             "malformed_registered": malformed_registered,
             "scored_hotkeys": scored_hotkeys,
+            "delivered_hotkeys": delivered_hotkeys,
+            "uids": uids if uid_by_hotkey is not None else None,
+            "coldkeys": coldkeys,
             "update_digests": update_digests,
             "available_digests": available_digests,
             "committed_repos": committed_repos,
@@ -1069,11 +1187,13 @@ def _continue_pending_consensus(
     last_pushed = str(pending.get("last_pushed_merge_digest") or "")
     if last_pushed != receipt_push_key:
         pushed_any = False
-        with contextlib.suppress(Exception):
+        try:
             from honmono.dt.report_api import push_dt_receipt
 
             if push_dt_receipt(lane.value, target_round, widx, proposer, receipt_envelope):
                 pushed_any = True
+        except Exception as exc:  # noqa: BLE001
+            log.warning("push_dt_receipt failed lane=%s r%s: %s", lane.value, target_round, exc)
         try:
             from honmono.dt.hf_store import maybe_hf_store
 
@@ -1083,6 +1203,7 @@ def _continue_pending_consensus(
                 pushed_any = True
         except Exception as exc:  # noqa: BLE001
             report["hf_receipt_error"] = str(exc)
+            log.warning("hf push_receipt failed lane=%s r%s: %s", lane.value, target_round, exc)
         if pushed_any:
             pending["last_pushed_merge_digest"] = receipt_push_key
             store.put_window_pending(lane.value, widx, pending)
@@ -1131,6 +1252,19 @@ def _continue_pending_consensus(
     )
     report["reporting_stake_share"] = reporting_stake_share
     report["active_validators"] = len(active_set)
+    # F8: Explicitly record counted and missing known validators, and warn loudly if any vote is absent.
+    counted_validators = sorted(set(reporting_now))
+    missing_validators = sorted(active_set - set(reporting_now))
+    report["counted_validators"] = counted_validators
+    report["missing_validators"] = missing_validators
+    if missing_validators and deadline_reached:
+        log.warning(
+            "lane=%s w=%s missing votes from %d active validator(s) at vote close: %s (F8)",
+            lane.value,
+            widx,
+            len(missing_validators),
+            [v[:12] for v in missing_validators],
+        )
     if (
         reporting_stake_share is not None
         and reporting_stake_share < float(DT_MIN_QUORUM_STAKE_FRACTION)
@@ -1143,6 +1277,12 @@ def _continue_pending_consensus(
             float(DT_MIN_QUORUM_STAKE_FRACTION) * 100.0,
         )
 
+    # F12: When more active validators exist than the minimum quorum, wait until either all
+    # active validators report OR the fixed vote-close block (deadline_reached) before deciding.
+    wait_for_close = bool(
+        eff_total_validators is not None and int(eff_total_validators) > int(quorum)
+    )
+
     # V2: Input reconciliation — if peers saw slightly different update sets or rounded scores,
     # check if a stake-majority agreed input set exists and reconcile before deciding!
     consensus_status = decide_publish(
@@ -1154,6 +1294,7 @@ def _continue_pending_consensus(
         total_stake=eff_total_stake,
         min_stake=min_stake_floor,
         deadline_reached=deadline_reached,
+        wait_for_close=wait_for_close,
     )
     reconciled_scores: dict[str, float] | None = (
         {str(k): float(v) for k, v in pending["reconciled_scores"].items()}
@@ -1176,6 +1317,73 @@ def _continue_pending_consensus(
         )
         if reconciled is not None:
             agreed_digests, agreed_scores = reconciled
+            # F1: Re-run ALL admission filters (registration, allowlist, copy, coldkey) on
+            # reconciled inputs BEFORE building agreed_receipt, paying, or merging so no
+            # minority/misconfigured validator can force a blocked, copy, or Sybil miner in.
+            pending_uids = pending.get("uids")
+            if isinstance(pending_uids, dict):
+                reg_ok, _ = filter_registered(list(agreed_scores), pending_uids)
+                reg_set = set(reg_ok)
+                agreed_scores = {hk: sc for hk, sc in agreed_scores.items() if hk in reg_set}
+            from honmono.dt.allowlist import resolve_allowlist
+
+            al_rec = resolve_allowlist()
+            if al_rec.mode == "allow" and not al_rec.hotkeys:
+                agreed_scores = {}
+            else:
+                agreed_scores, _ = al_rec.filter_scores(agreed_scores)
+
+            # Re-run anti-copy on reconciled updates (skipping each miner's own stalled-round entries).
+            merged_repos: dict[str, str] = dict(pending.get("committed_repos") or {})
+            for pr in peer_receipts:
+                for hk_r, repo_r in pr.update_repos:
+                    if repo_r and hk_r not in merged_repos:
+                        merged_repos[hk_r] = repo_r
+            if agreed_scores:
+                rec_loaded_hks: list[str] = []
+                rec_loaded_upds: list[WeightUpdate] = []
+                for hk in sorted(agreed_scores):
+                    up_path = store._update_dir(lane.value, target_round, hk)  # noqa: SLF001
+                    if up_path.is_dir():
+                        try:
+                            rec_loaded_upds.append(load_update(up_path))
+                            rec_loaded_hks.append(hk)
+                        except Exception:  # noqa: BLE001
+                            continue
+                if rec_loaded_upds:
+                    prior_raw = store.get_prior_round_sketches_by_hotkey(
+                        lane.value, target_round, before_window=widx,
+                    )
+                    prior_ent = [
+                        (p_hk, p_dig, torch.tensor(p_vec, dtype=torch.float32) if p_vec else None)
+                        for p_hk, p_dig, p_vec in prior_raw
+                    ]
+                    prev_w_raw = store.get_prev_round_winner_sketches(lane.value, target_round)
+                    prev_w_ent = [
+                        (w_hk, w_dig, torch.tensor(w_vec, dtype=torch.float32) if w_vec else None)
+                        for w_hk, w_dig, w_vec in prev_w_raw
+                    ]
+                    _, rec_copy_blocked, _ = filter_duplicate_updates(
+                        rec_loaded_upds,
+                        score_by_hotkey=agreed_scores,
+                        hotkeys=rec_loaded_hks,
+                        prior_entries=prior_ent,
+                        prev_round_winners=prev_w_ent,
+                    )
+                    for hk in rec_copy_blocked:
+                        agreed_scores.pop(hk, None)
+
+            # Re-run anti-Sybil (one paying hotkey per coldkey, best agreed score wins).
+            pending_coldkeys = pending.get("coldkeys")
+            if isinstance(pending_coldkeys, dict) and pending_coldkeys and agreed_scores:
+                rec_ranked = sorted(agreed_scores, key=lambda h: (-float(agreed_scores[h]), h))
+                rec_kept_ck, _ = filter_one_per_coldkey(
+                    rec_ranked, coldkey_by_hotkey=pending_coldkeys,
+                )
+                ck_set = set(rec_kept_ck)
+                agreed_scores = {hk: sc for hk, sc in agreed_scores.items() if hk in ck_set}
+
+            agreed_digests = {hk: d for hk, d in agreed_digests.items() if hk in agreed_scores}
             agreed_digests_map = dict(agreed_digests)
             # F4: Apply deterministic sync check (>= 0.5) and top-K cap BEFORE receipt & merge
             # so stale-parent updates never enter the merge and one top-10 governs merge + pay.
@@ -1191,11 +1399,6 @@ def _continue_pending_consensus(
             if agreed_positive:
                 # L4 + Option 1: Preserve immutable raw_scores and merged update_repos metadata.
                 raw_sc_map = dict(receipt.raw_scores or receipt.scores)
-                merged_repos: dict[str, str] = dict(pending.get("committed_repos") or {})
-                for pr in peer_receipts:
-                    for hk_r, repo_r in pr.update_repos:
-                        if repo_r and hk_r not in merged_repos:
-                            merged_repos[hk_r] = repo_r
                 # G2: Deterministically re-merge the agreed inputs BEFORE signing agreed_receipt
                 # so receipt.next_digest (covered by the whole-receipt signature) binds to the
                 # exact θ digest the Option 1 publisher produces, never the stale first-pass merge.
@@ -1266,6 +1469,7 @@ def _continue_pending_consensus(
                             available_updates=agreed_receipt.available_updates,
                             raw_scores=agreed_receipt.raw_scores,
                             update_repos=agreed_receipt.update_repos,
+                            params_digest=agreed_receipt.params_digest,
                         )
                     reconciled_scores = agreed_positive
                     reconciled_used = sorted(agreed_positive)
@@ -1278,18 +1482,22 @@ def _continue_pending_consensus(
                     reconciled_env = {"proposer": proposer, "receipt": receipt.to_dict()}
                     store.put_receipt(lane.value, target_round, proposer, reconciled_env)
                     pushed_rec = False
-                    with contextlib.suppress(Exception):
+                    try:
                         from honmono.dt.report_api import push_dt_receipt
 
                         if push_dt_receipt(lane.value, target_round, widx, proposer, reconciled_env):
                             pushed_rec = True
-                    with contextlib.suppress(Exception):
+                    except Exception as exc:  # noqa: BLE001
+                        log.warning("push_dt_receipt (reconciled) failed: %s", exc)
+                    try:
                         from honmono.dt.hf_store import maybe_hf_store
 
                         hf = maybe_hf_store(store)
                         if hf is not None and hf.token:
                             hf.push_receipt(lane.value, target_round, proposer, reconciled_env)
                             pushed_rec = True
+                    except Exception as exc:  # noqa: BLE001
+                        log.warning("hf push_receipt (reconciled) failed: %s", exc)
                     if pushed_rec:
                         pending["last_pushed_merge_digest"] = (
                             f"{receipt.merge_digest}:{receipt.next_digest}"
@@ -1304,6 +1512,7 @@ def _continue_pending_consensus(
                         total_stake=eff_total_stake,
                         min_stake=min_stake_floor,
                         deadline_reached=deadline_reached,
+                        wait_for_close=wait_for_close,
                     )
                 # L4: A valid reconciled input exists; wait before deadline for peers to match it.
                 if consensus_status != "publish" and not deadline_reached:
@@ -1394,8 +1603,11 @@ def _continue_pending_consensus(
                     push_telemetry=False,
                 )
 
-    # Terminal state reached: apply peers slashes & ratings ONCE (V6).
+    # Terminal state reached: apply peers slashes & ratings ONCE (V6/F7).
+    # F7: Pass ALL valid on-time delivered hotkeys (not just top-10 reconciled_scores) so
+    # miners ranked 11+ are never punished as absent.
     eff_scores = reconciled_scores if reconciled_scores is not None else score_map
+    delivered_all = set(pending.get("delivered_hotkeys") or ()) | set(score_map) | set(eff_scores)
     _, final_shares = _apply_final_peers(
         peers_file,
         active_scores=eff_scores,
@@ -1404,6 +1616,7 @@ def _continue_pending_consensus(
         malformed_registered=malformed_registered,
         power=power,
         target_round=target_round,
+        delivered_hotkeys=delivered_all,
     )
     report["shares"] = final_shares
 
@@ -1548,6 +1761,25 @@ def _continue_pending_consensus(
                     report["store_digest"] = content_digest
                     report["next_digest"] = next_digest
                     report["next_round"] = next_round
+                    # Record round winner sketches so replaying this round's winning delta
+                    # onto the next round is caught by cross-round anti-copy.
+                    with contextlib.suppress(Exception):
+                        from honmono.dt.admission import projection_vector
+
+                        w_digs: dict[str, str] = {}
+                        w_projs: dict[str, list[float]] = {}
+                        for hk_w in used_final:
+                            up_p = store._update_dir(lane.value, target_round, hk_w)  # noqa: SLF001
+                            if up_p.is_dir():
+                                u_w = load_update(up_p)
+                                w_digs[hk_w] = tensors_digest(u_w.tensors)
+                                w_projs[hk_w] = (
+                                    projection_vector(u_w.tensors).detach().cpu().float().tolist()
+                                )
+                        if w_digs or w_projs:
+                            store.put_round_winner_sketches(
+                                lane.value, target_round, digests=w_digs, projections=w_projs,
+                            )
                     dg1 = _encode_global_announcement(
                         store, lane, next_round, next_digest,
                         existing_globals=existing_globals,

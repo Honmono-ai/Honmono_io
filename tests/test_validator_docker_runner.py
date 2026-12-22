@@ -25,7 +25,18 @@ def test_build_run_command_cpu_defaults() -> None:
     assert "--gpus" not in cmd
     assert DEFAULT_CPU_IMAGE in cmd
     assert "/var/lib/honmono:/var/lib/honmono" in cmd
-    assert "/var/lib/honmono/wallets:/wallets:ro" in cmd
+    assert "/opt/honmono-validator/wallets:/wallets:ro" in cmd
+
+
+def test_wallet_dir_inside_data_dir_is_refused() -> None:
+    import pytest
+
+    cfg = ValidatorImageConfig(
+        data_dir=Path("/var/lib/honmono"),
+        wallet_dir=Path("/var/lib/honmono/wallets"),
+    )
+    with pytest.raises(ValueError, match="outside read-write data_dir"):
+        build_run_command(cfg)
 
 
 def test_build_run_command_gpu_and_overrides() -> None:

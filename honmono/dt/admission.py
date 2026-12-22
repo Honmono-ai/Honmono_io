@@ -169,10 +169,17 @@ def filter_duplicate_updates(
     hotkeys: list[str] | None = None,
     prior_digests: set[str] | None = None,
     prior_projections: list[torch.Tensor] | None = None,
+    prior_entries: list[tuple[str, str, torch.Tensor | None]] | None = None,
+    prev_round_winners: list[tuple[str, str, torch.Tensor | None]] | None = None,
 ) -> tuple[list[WeightUpdate], list[str], dict[str, Any]]:
     """Drop near-clone Δs: exact digest, pairwise cosine ≥ threshold, or linear-combination
-    subspace cosine ≥ subspace_threshold vs better-scored peers and prior stalled-round reveals (V9).
+    subspace cosine ≥ subspace_threshold vs better-scored peers and prior reveals (V9/F3).
 
+    When ``prior_entries`` (``(prior_hotkey, prior_digest, prior_projection)``) is supplied,
+    entries belonging to the SAME hotkey are skipped so honest miners continuing to train
+    across a stalled round are never flagged as copies of their own earlier work (F3).
+    Entries in ``prev_round_winners`` (from ``round - 1``) apply to ALL hotkeys so replaying
+    last round's winning delta onto a new round is caught.
     When ``hotkeys`` is provided, each update is keyed by its verified committing hotkey (V1).
     """
     thr = DT_DUP_COSINE if cosine_threshold is None else float(cosine_threshold)
@@ -184,8 +191,7 @@ def filter_duplicate_updates(
     )
     ranked = sorted(
         paired,
-        key=lambda item: float(score_by_hotkey.get(item[0], -1e9)),
-        reverse=True,
+        key=lambda item: (-float(score_by_hotkey.get(item[0], -1e9)), item[0]),
     )
     kept: list[WeightUpdate] = []
     kept_vecs: list[torch.Tensor] = []
@@ -193,18 +199,38 @@ def filter_duplicate_updates(
     digests: dict[str, str] = {}
     projections: dict[str, torch.Tensor] = {}
     winners_by_digest: dict[str, str] = {}
-    seen_prior = set(prior_digests or ())
-    prior_vecs = list(prior_projections or ())
+    legacy_prior_digests = set(prior_digests or ())
+    legacy_prior_vecs = list(prior_projections or ())
+    attr_prior = list(prior_entries or ())
+    prev_winners = list(prev_round_winners or ())
+
     for hk, update in ranked:
         digest = tensors_digest(update.tensors)
         digests[hk] = digest
-        if digest in seen_prior or digest in winners_by_digest:
+        # Build per-candidate prior sets excluding this miner's own stalled-round entries (F3).
+        cand_prior_digests = set(legacy_prior_digests)
+        cand_prior_vecs = list(legacy_prior_vecs)
+        for p_hk, p_dig, p_vec in attr_prior:
+            if p_hk and p_hk == hk:
+                continue
+            if p_dig:
+                cand_prior_digests.add(p_dig)
+            if p_vec is not None and p_vec.numel() > 0:
+                cand_prior_vecs.append(p_vec)
+        # Cross-round winner replay check applies to everyone (including self-replay on new θ).
+        for _w_hk, w_dig, w_vec in prev_winners:
+            if w_dig:
+                cand_prior_digests.add(w_dig)
+            if w_vec is not None and w_vec.numel() > 0:
+                cand_prior_vecs.append(w_vec)
+
+        if digest in cand_prior_digests or digest in winners_by_digest:
             blocked.append(hk)
             continue
         vec = projection_vector(update.tensors)
         projections[hk] = vec
         dup = False
-        for pvec in prior_vecs:
+        for pvec in cand_prior_vecs:
             if cosine_vectors(vec, pvec) >= thr:
                 blocked.append(hk)
                 dup = True
@@ -218,8 +244,8 @@ def filter_duplicate_updates(
                 break
         if dup:
             continue
-        # V9: Fit candidate against ALL earlier sketches + accepted peers together (linear combos).
-        basis = prior_vecs + kept_vecs
+        # V9: Fit candidate against ALL other miners' earlier sketches + accepted peers together.
+        basis = cand_prior_vecs + kept_vecs
         if len(basis) >= 2 and subspace_cosine(vec, basis) >= sub_thr:
             blocked.append(hk)
             continue

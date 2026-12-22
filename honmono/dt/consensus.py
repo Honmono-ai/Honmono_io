@@ -10,7 +10,13 @@ from dataclasses import dataclass
 from typing import Any
 
 from honmono.core.hashing import canonical_json, short_digest
-from honmono.dt.constants import DT_QUORUM_STAKE_FRACTION, DT_SCORE_DECIMALS, MECHANISM_DT
+from honmono.dt.constants import (
+    DT_MAX_PLAUSIBLE_SCORE,
+    DT_QUORUM_STAKE_FRACTION,
+    DT_SCORE_DECIMALS,
+    MECHANISM_DT,
+    scoring_params_digest,
+)
 
 
 @dataclass(frozen=True, slots=True)
@@ -37,6 +43,7 @@ class MergeReceipt:
     raw_scores: tuple[tuple[str, float], ...] = ()
     update_repos: tuple[tuple[str, str], ...] = ()
     mechanism: str = MECHANISM_DT
+    params_digest: str = ""
 
     def to_dict(self) -> dict[str, Any]:
         payload: dict[str, Any] = {
@@ -51,6 +58,8 @@ class MergeReceipt:
             "merge_digest": self.merge_digest,
             "mechanism": self.mechanism,
         }
+        if self.params_digest:
+            payload["params_digest"] = self.params_digest
         if self.available_updates:
             payload["available_updates"] = [[h, d] for h, d in self.available_updates]
         if self.raw_scores:
@@ -97,6 +106,7 @@ class MergeReceipt:
             raw_scores=raw_sc,
             update_repos=repos,
             mechanism=str(data.get("mechanism") or ""),
+            params_digest=str(data.get("params_digest") or ""),
         )
 
 
@@ -110,11 +120,14 @@ def compute_merge_digest(
     update_digests: Mapping[str, str],
     scores: Mapping[str, float],
     window: int = 0,
+    params_digest: str = "",
 ) -> str:
-    """Canonical hash over agreed inputs: sorted contributors + digests + rounded scores (V2).
+    """Canonical hash over agreed inputs: sorted contributors + digests + rounded scores (V2/F16).
 
     Deliberately excludes ``next_digest`` so bit-level CPU float differences
     cannot split honest validators that agree on inputs and rounded scores.
+    Includes ``params_digest`` when supplied so validators running altered payout/scoring
+    knobs cannot silently agree with honest validators (F16).
     """
     del next_digest  # informational only; never part of consensus identity (V2)
     used_sorted = tuple(sorted(str(h) for h in used))
@@ -126,7 +139,7 @@ def compute_merge_digest(
     score_rows = tuple(
         (hk, round(float(scores.get(hk, 0.0)), int(DT_SCORE_DECIMALS))) for hk in used_sorted
     )
-    payload = {
+    payload: dict[str, Any] = {
         "lane": str(lane),
         "window": int(window),
         "round": int(round_index),
@@ -135,6 +148,8 @@ def compute_merge_digest(
         "update_digests": [[h, d.lower()] for h, d in updates],
         "scores": [[h, s] for h, s in score_rows],
     }
+    if params_digest:
+        payload["params_digest"] = str(params_digest).strip().lower()
     return hashlib.sha256(canonical_json(payload)).hexdigest()
 
 
@@ -151,6 +166,7 @@ def build_receipt(
     available_updates: Mapping[str, str] | None = None,
     raw_scores: Mapping[str, float] | None = None,
     update_repos: Mapping[str, str] | None = None,
+    params_digest: str | None = None,
 ) -> MergeReceipt:
     used_sorted = tuple(sorted(str(h) for h in used))
     updates = tuple(
@@ -168,6 +184,7 @@ def build_receipt(
     repo_rows = tuple(
         sorted((str(k), str(v)) for k, v in (update_repos or {}).items() if str(v).strip())
     )
+    p_dig = scoring_params_digest() if params_digest is None else str(params_digest).strip().lower()
     merge = compute_merge_digest(
         lane=lane,
         round_index=round_index,
@@ -177,6 +194,7 @@ def build_receipt(
         update_digests=dict(updates),
         scores=dict(score_rows),
         window=window,
+        params_digest=p_dig,
     )
     return MergeReceipt(
         lane=str(lane),
@@ -191,6 +209,7 @@ def build_receipt(
         available_updates=avail_rows,
         raw_scores=raw_rows,
         update_repos=repo_rows,
+        params_digest=p_dig,
     )
 
 
@@ -312,25 +331,39 @@ def reconcile_inputs(
         if best_c >= max(1, int(quorum)) and best_w > total_w / 2.0 and (best_w / total_w) >= frac:
             agreed_digests[hk] = best_dig
 
-    # 2) Score agreement: stake-weighted median over each validator's immutable raw_scores (L4/V2).
+    # 2) Score agreement (F1): stake-weighted median over each validator's immutable raw_scores,
+    # REQUIRING >50% of reporting stake AND >= quorum to have ACTUALLY SCORED that (hk, dig)
+    # with a plausible finite score. A miner blocked by majority stake (missing from their
+    # raw_scores) can NEVER be forced through by a small minority or rogue validator.
+    max_sc = float(DT_MAX_PLAUSIBLE_SCORE)
     score_samples: dict[str, list[tuple[float, float]]] = {}
+    score_weight: dict[str, float] = {}
+    score_count: dict[str, int] = {}
     for receipt, w in zip(all_receipts, weights, strict=True):
         r_scores = dict(receipt.raw_scores or receipt.scores)
         r_digests = dict(receipt.available_updates or receipt.update_digests)
         for hk, dig in agreed_digests.items():
             if hk in r_scores and str(r_digests.get(hk, "")).lower() == dig:
                 val = float(r_scores[hk])
-                if math.isfinite(val):
+                if math.isfinite(val) and abs(val) <= max_sc:
                     score_samples.setdefault(hk, []).append((val, w))
+                    score_weight[hk] = score_weight.get(hk, 0.0) + w
+                    score_count[hk] = score_count.get(hk, 0) + 1
 
     agreed_scores: dict[str, float] = {}
+    final_digests: dict[str, str] = {}
     for hk in sorted(agreed_digests):
         samples = score_samples.get(hk)
+        sw = score_weight.get(hk, 0.0)
+        sc = score_count.get(hk, 0)
         if not samples:
             continue
+        if sc < max(1, int(quorum)) or sw <= total_w / 2.0 or (sw / total_w) < frac - 1e-12:
+            continue
         agreed_scores[hk] = round(_weighted_median(samples), int(DT_SCORE_DECIMALS))
+        final_digests[hk] = agreed_digests[hk]
 
-    return agreed_digests, agreed_scores
+    return final_digests, agreed_scores
 
 
 def quorum_reached(
@@ -361,6 +394,7 @@ def decide_publish(
     stake_fraction: float | None = None,
     min_stake: float | None = None,
     deadline_reached: bool = False,
+    wait_for_close: bool = False,
 ) -> str:
     """``publish`` | ``await`` | ``diverge`` (V2/F3).
 
@@ -418,32 +452,35 @@ def decide_publish(
         and (win_w / denom_weight) >= frac - 1e-12
         and meets_floor
     )
-    if has_quorum:
-        return "publish" if local_key == winner else "diverge"
-
-    # Wait if more peers can still arrive before deadline and form a quorum.
+    # Wait if more peers can still arrive before the fixed vote-close block (F12).
     all_reported = (
         total_validators is not None
         and int(total_validators) >= q
         and len(all_receipts) >= int(total_validators)
     )
+    if wait_for_close and not deadline_reached and not all_reported:
+        return "await"
+    if has_quorum:
+        return "publish" if local_key == winner else "diverge"
+
     if deadline_reached or all_reported:
         return "diverge"
     return "await"
 
 
 def receipt_merge_digest_valid(receipt: MergeReceipt) -> bool:
-    """Recompute ``merge_digest`` from the receipt's own fields and refuse any mismatch (G2)."""
+    """Recompute ``merge_digest`` from the receipt's own fields and refuse any mismatch (G2/F1/F16)."""
     if not receipt.lane or not receipt.merge_digest:
         return False
     used_list = [str(h) for h in receipt.used]
     if len(used_list) != len(set(used_list)):
         return False
+    max_sc = float(DT_MAX_PLAUSIBLE_SCORE)
     for _h, sc in receipt.scores:
-        if not math.isfinite(float(sc)):
+        if not math.isfinite(float(sc)) or abs(float(sc)) > max_sc:
             return False
     for _h, sc in receipt.raw_scores:
-        if not math.isfinite(float(sc)):
+        if not math.isfinite(float(sc)) or abs(float(sc)) > max_sc:
             return False
     recomputed = compute_merge_digest(
         lane=receipt.lane,
@@ -453,19 +490,20 @@ def receipt_merge_digest_valid(receipt: MergeReceipt) -> bool:
         update_digests={str(h): str(d) for h, d in receipt.update_digests},
         scores={str(h): float(s) for h, s in receipt.scores},
         window=receipt.window,
+        params_digest=receipt.params_digest,
     )
     return receipt.merge_digest.strip().lower() == recomputed.lower()
 
 
 def receipt_signing_payload(receipt: MergeReceipt) -> bytes:
-    """Canonical SHA-256 signing payload covering EVERY receipt field except ``signature`` (G2/1.5.0).
+    """Canonical SHA-256 signing payload covering EVERY receipt field except ``signature`` (G2/1.5.0/F16).
 
-    Includes ``mechanism``, ``round``, ``window``, ``proposer``, ``parent_digest``,
-    ``next_digest``, ``merge_digest``, ``used``, ``update_digests``, ``scores``,
-    ``available_updates``, ``raw_scores``, and ``update_repos`` so neither a relay nor an
-    un-upgraded validator can alter any field or mix across mechanism versions.
+    Includes ``mechanism``, ``params_digest``, ``round``, ``window``, ``proposer``,
+    ``parent_digest``, ``next_digest``, ``merge_digest``, ``used``, ``update_digests``,
+    ``scores``, ``available_updates``, ``raw_scores``, and ``update_repos`` so neither a
+    relay nor an altered/un-upgraded validator can tamper with any field or scoring knob.
     """
-    body = {
+    body: dict[str, Any] = {
         "v": 3,
         "mechanism": str(receipt.mechanism),
         "lane": str(receipt.lane),
@@ -488,6 +526,8 @@ def receipt_signing_payload(receipt: MergeReceipt) -> bytes:
         ],
         "update_repos": [[str(h), str(r)] for h, r in receipt.update_repos],
     }
+    if receipt.params_digest:
+        body["params_digest"] = str(receipt.params_digest).strip().lower()
     digest = hashlib.sha256(canonical_json(body)).hexdigest()
     return f"honmono:receipt:v3:{digest}".encode()
 
@@ -504,6 +544,7 @@ def sign_receipt(receipt: MergeReceipt, signer: Any) -> MergeReceipt:
             update_digests={str(h): str(d) for h, d in receipt.update_digests},
             scores={str(h): float(s) for h, s in receipt.scores},
             window=receipt.window,
+            params_digest=receipt.params_digest,
         )
     mech = str(receipt.mechanism or MECHANISM_DT)
     unsigned = MergeReceipt(
@@ -522,6 +563,7 @@ def sign_receipt(receipt: MergeReceipt, signer: Any) -> MergeReceipt:
         raw_scores=receipt.raw_scores,
         update_repos=receipt.update_repos,
         mechanism=mech,
+        params_digest=receipt.params_digest,
     )
     signature = signer.sign(receipt_signing_payload(unsigned))
     return MergeReceipt(
@@ -540,6 +582,7 @@ def sign_receipt(receipt: MergeReceipt, signer: Any) -> MergeReceipt:
         raw_scores=unsigned.raw_scores,
         update_repos=unsigned.update_repos,
         mechanism=unsigned.mechanism,
+        params_digest=unsigned.params_digest,
     )
 
 

@@ -29,7 +29,7 @@ Score miner updates on your private holdout, reach median consensus with peer va
 | Machine | Docker + 6+ CPU cores, 12–32 GB RAM, NVMe — **NVIDIA GPU (`bateesa/validatot:gpu`) recommended for large mainnet subnets** |
 | Wallet | Registered hotkey on netuid **140** (or **737** testnet) with `validator_permit = true` (mount hotkey + `coldkeypub.txt` only — never copy private coldkeys) |
 | API token | Individual `HONMONO_VALIDATOR_TOKEN` issued from `https://honmono.io/admin` → **Validator tokens** |
-| Holdout | Local private `/var/lib/honmono/holdout` (`{scan,photo,digital}/{authentic,forged}`, ≥256 pages @ 512 px) + local `HONMONO_DT_HOLDOUT_SECRET` |
+| Holdout | Local private `/var/lib/honmono/holdout` (`{scan,photo,digital}/{authentic,forged,masks}`, ≥256 pages — **1,000+ pages recommended** so scoring & disjoint gate splits rotate cleanly @ 512 px) + local `HONMONO_DT_HOLDOUT_SECRET` |
 | PoC corpora | Optional `/var/lib/honmono/corpora` for active Proof of Compute (without it, PoC applies the `0.25` floor uniformly) |
 | Hugging Face | `honmonolabo/monodetector` read-only (baked in; only owner/publisher hosts set `HONMONO_DT_HF_TOKEN`) |
 
@@ -52,18 +52,22 @@ Confirm your UID shows `VPERMIT = *` (`true`). You can also view all validator U
 
 ### Step 2 — Prepare host directories & private holdout
 
-Place ≥256 sealed pages (512×512) per lane under `/var/lib/honmono/holdout` and set ownership to UID `10001` (container non-root user):
+Place ≥256 sealed pages (1,000+ pages recommended for disjoint scoring + gate rotation, 512×512) per lane under `/var/lib/honmono/holdout` (with optional forged-region masks in `masks/`), and keep your **hotkey-only wallet folder OUTSIDE `/var/lib/honmono`** at `/opt/honmono-validator/wallets` so the `/wallets:ro` mount stays genuinely read-only:
 
 ```text
-/var/lib/honmono/
-├── holdout/{scan,photo,digital}/{authentic,forged}
-├── corpora/                  # optional PoC corpora
-└── wallets/validator/hotkeys/default
+/var/lib/honmono/                          # read-write state & holdout
+├── holdout/{scan,photo,digital}/{authentic,forged,masks}
+├── corpora/                               # optional PoC corpora
+└── state/
+
+/opt/honmono-validator/                    # read-only secrets & hotkey ONLY
+├── .env                                   # chmod 600
+└── wallets/validator/hotkeys/default      # NEVER copy coldkeys here
 ```
 
 ```bash
-sudo mkdir -p /var/lib/honmono/{holdout,corpora,state,wallets}
-sudo chown -R 10001:10001 /var/lib/honmono
+sudo mkdir -p /var/lib/honmono/{holdout,corpora,state} /opt/honmono-validator/wallets
+sudo chown -R 10001:10001 /var/lib/honmono /opt/honmono-validator/wallets
 ```
 
 ### Step 3 — Create `/opt/honmono-validator/.env`
@@ -92,7 +96,7 @@ docker run --rm \
   --shm-size=2g --tmpfs /tmp:rw,noexec,nosuid,size=2g \
   --env-file /opt/honmono-validator/.env \
   -v /var/lib/honmono:/var/lib/honmono \
-  -v /var/lib/honmono/wallets:/wallets:ro \
+  -v /opt/honmono-validator/wallets:/wallets:ro \
   bateesa/validatot:latest dt doctor --live
 ```
 
@@ -110,6 +114,7 @@ Confirm `"hard_fail": false` and `"ok": true`.
 
 # Other commands:
 ./scripts/run_validator.sh doctor     # run dt doctor --live inside the image
+./scripts/run_validator.sh status     # show container status
 ./scripts/run_validator.sh logs       # follow container logs
 ./scripts/run_validator.sh stop       # stop container
 ./scripts/run_validator.sh pull       # pull latest image
@@ -131,7 +136,7 @@ docker run -d --name honmono-validator --restart unless-stopped \
   -p 127.0.0.1:9108:9108 \
   --env-file /opt/honmono-validator/.env \
   -v /var/lib/honmono:/var/lib/honmono \
-  -v /var/lib/honmono/wallets:/wallets:ro \
+  -v /opt/honmono-validator/wallets:/wallets:ro \
   bateesa/validatot:latest
 
 # NVIDIA GPU host (add --gpus all, -e HONMONO_DT_DEVICE=cuda, and :gpu):
@@ -142,7 +147,7 @@ docker run -d --gpus all --name honmono-validator --restart unless-stopped \
   --env-file /opt/honmono-validator/.env \
   -e HONMONO_DT_DEVICE=cuda \
   -v /var/lib/honmono:/var/lib/honmono \
-  -v /var/lib/honmono/wallets:/wallets:ro \
+  -v /opt/honmono-validator/wallets:/wallets:ro \
   bateesa/validatot:gpu
 ```
 

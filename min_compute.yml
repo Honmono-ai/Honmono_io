@@ -1,25 +1,25 @@
-version: "0.2.0"
-netuid: 0
-network: test
+version: "1.5.0-dt"
+netuid: 140
+network: finney
 
 miner:
   rationale: >
-    Miners host nothing. They train a document-forgery detector, publish the
-    package on Hugging Face and commit its hash on chain. The only hardware
-    requirement is what training needs.
+    Miners train local delta updates on Honmono's fixed doc_forensic backbone,
+    commit a multi-lane dt2 hash on chain, and reveal update bytes to their own
+    Hugging Face repo. CPU training works; GPU is optional for faster steps.
   training:
-    gpu: "none"
+    gpu: "optional"
     cpu_cores: 8
-    ram_gb: 32
+    ram_gb: 16
     disk_gb: 200
-  local_scoring:
-    note: "honmono miner score runs your model on CPU, one thread, float32"
+  readiness_check:
+    note: "honmono dt doctor --miner --live verifies repo, token, data root, and chain readiness"
 
 validator:
-  gpu: "none"
-  cpu_cores: 8
-  ram_gb: 32
-  disk_gb: 500
+  gpu: "optional (NVIDIA CUDA recommended for large mainnet subnets)"
+  cpu_cores: 6
+  ram_gb: 16
+  disk_gb: 200
   disk_type: NVMe
   software: ["Ubuntu 22.04 or 24.04", "Docker 27+"]
-  uptime: "running from a competition's reveal block until weights are set at its end block, and continuously for the weights keeper"
+  uptime: "continuous Docker container (honmono validator run / ./scripts/run_validator.sh) scoring every 360-block window and keeping weights refreshed"

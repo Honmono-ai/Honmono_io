@@ -5,6 +5,7 @@
 #   ./scripts/run_validator.sh                 # start mainnet validator (CPU)
 #   ./scripts/run_validator.sh --gpu           # start mainnet validator (NVIDIA GPU)
 #   ./scripts/run_validator.sh doctor          # run dt doctor --live inside image
+#   ./scripts/run_validator.sh status          # show container status
 #   ./scripts/run_validator.sh logs            # follow container logs
 #   ./scripts/run_validator.sh stop            # stop & remove container
 #   ./scripts/run_validator.sh pull            # pull latest image
@@ -13,7 +14,7 @@
 #   HONMONO_VALIDATOR_IMAGE   (default: bateesa/validatot:latest or :gpu with --gpu)
 #   HONMONO_VALIDATOR_ENV     (default: /opt/honmono-validator/.env)
 #   HONMONO_DATA_DIR          (default: /var/lib/honmono)
-#   HONMONO_WALLET_DIR        (default: /var/lib/honmono/wallets)
+#   HONMONO_WALLET_DIR        (default: /opt/honmono-validator/wallets — MUST be outside DATA_DIR)
 #   HONMONO_CONTAINER_NAME    (default: honmono-validator)
 
 set -euo pipefail
@@ -24,7 +25,7 @@ EXTRA_ARGS=()
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
-    run|doctor|logs|stop|pull)
+    run|doctor|status|logs|stop|pull)
       ACTION="$1"
       shift
       ;;
@@ -33,12 +34,22 @@ while [[ $# -gt 0 ]]; do
       shift
       ;;
     -h|--help)
-      sed -n '2,18p' "$0" | sed 's/^# \{0,1\}//'
+      sed -n '2,19p' "$0" | sed 's/^# \{0,1\}//'
       exit 0
       ;;
-    *)
+    --)
+      shift
+      EXTRA_ARGS+=("$@")
+      break
+      ;;
+    -*)
       EXTRA_ARGS+=("$1")
       shift
+      ;;
+    *)
+      echo "Unknown command: $1" >&2
+      echo "Valid commands: run | doctor | status | logs | stop | pull (or pass container args after --)" >&2
+      exit 2
       ;;
   esac
 done
@@ -46,7 +57,7 @@ done
 CONTAINER_NAME="${HONMONO_CONTAINER_NAME:-honmono-validator}"
 ENV_FILE="${HONMONO_VALIDATOR_ENV:-/opt/honmono-validator/.env}"
 DATA_DIR="${HONMONO_DATA_DIR:-/var/lib/honmono}"
-WALLET_DIR="${HONMONO_WALLET_DIR:-/var/lib/honmono/wallets}"
+WALLET_DIR="${HONMONO_WALLET_DIR:-/opt/honmono-validator/wallets}"
 
 if [[ -n "${HONMONO_VALIDATOR_IMAGE:-}" ]]; then
   IMAGE="${HONMONO_VALIDATOR_IMAGE}"
@@ -60,6 +71,9 @@ case "$ACTION" in
   pull)
     exec docker pull "$IMAGE"
     ;;
+  status)
+    exec docker ps -a --filter "name=^/${CONTAINER_NAME}$" --format "table {{.Names}}\t{{.Image}}\t{{.Status}}\t{{.Ports}}"
+    ;;
   logs)
     exec docker logs -f --tail 100 "$CONTAINER_NAME"
     ;;
@@ -67,6 +81,15 @@ case "$ACTION" in
     exec docker rm -f "$CONTAINER_NAME"
     ;;
 esac
+
+# F4: Refuse overlapping mounts where read-only wallet dir sits inside read-write DATA_DIR.
+DATA_NORM="${DATA_DIR%/}"
+WALLET_NORM="${WALLET_DIR%/}"
+if [[ "$WALLET_NORM" == "$DATA_NORM" || "$WALLET_NORM" == "${DATA_NORM}/"* ]]; then
+  echo "ERROR: HONMONO_WALLET_DIR ($WALLET_DIR) must be outside read-write HONMONO_DATA_DIR ($DATA_DIR)" >&2
+  echo "Move your hotkey-only wallet folder to /opt/honmono-validator/wallets so /wallets:ro stays isolated." >&2
+  exit 1
+fi
 
 if [[ ! -f "$ENV_FILE" ]]; then
   echo "Missing env file: $ENV_FILE" >&2

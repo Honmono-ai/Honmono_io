@@ -54,8 +54,28 @@ def _select_rotated(
     return [items[i] for i in order[:take]]
 
 
+def _find_companion_mask(image_path: Path, search_root: Path) -> Path | None:
+    """Locate an optional forged-region mask for ``image_path`` under guide layouts (F13)."""
+    mask_exts = (".png", ".tif", ".tiff", ".bmp", ".jpg", ".jpeg")
+    mask_dirs = (
+        image_path.parent.parent / "masks",
+        image_path.parent.parent / "mask",
+        search_root / "masks",
+        search_root / "mask",
+    )
+    stem = image_path.stem
+    for mdir in mask_dirs:
+        if not mdir.is_dir():
+            continue
+        for ext in mask_exts:
+            cand = mdir / f"{stem}{ext}"
+            if cand.is_file():
+                return cand
+    return None
+
+
 def _items_from_holdout_root(root: Path, lane: Lane) -> list[TrainItem]:
-    """Sealed tree: ``root/{lane}/authentic|forged/…`` or flat ``root/authentic|forged``."""
+    """Sealed tree: ``root/{lane}/authentic|forged[/masks]/…`` or flat ``root/authentic|forged``."""
     from honmono.dt.datasets.base import list_images
     from honmono.starter.common import TrainItem as TI
     from honmono.starter.common import items_from_sources
@@ -68,7 +88,16 @@ def _items_from_holdout_root(root: Path, lane: Lane) -> list[TrainItem]:
     try:
         sourced = items_from_sources(search, lane)
         if sourced:
-            return sourced
+            return [
+                TI(
+                    it.path,
+                    it.label,
+                    mask=it.mask or (
+                        _find_companion_mask(it.path, search) if it.label == 1 else None
+                    ),
+                )
+                for it in sourced
+            ]
     except Exception:  # noqa: BLE001
         pass
     out: list[TI] = []
@@ -81,7 +110,10 @@ def _items_from_holdout_root(root: Path, lane: Lane) -> list[TrainItem]:
         if name in auth_names:
             out.extend(TI(p, 0) for p in list_images(folder))
         elif name in fake_names:
-            out.extend(TI(p, 1) for p in list_images(folder))
+            out.extend(
+                TI(p, 1, mask=_find_companion_mask(p, search))
+                for p in list_images(folder)
+            )
     return out
 
 
@@ -100,8 +132,9 @@ def load_sealed_holdout_items(
     *,
     round_index: int = 0,
     validator_hotkey: str = "",
+    exclude_paths: set[Path] | None = None,
 ) -> list[TrainItem]:
-    """Load validator-local sealed pool and rotate with this validator's private seed (L4)."""
+    """Load validator-local sealed pool and rotate with this validator's private seed (L4/F13)."""
     lane_obj = Lane.parse(lane)
     secret = (
         os.environ.get("HONMONO_DT_HOLDOUT_SECRET")
@@ -145,6 +178,10 @@ def load_sealed_holdout_items(
         items = [] if not allow_synth else _items_from_corpora(lane_obj)
     if not items:
         return []
+    if exclude_paths:
+        disjoint = [it for it in items if it.path not in exclude_paths]
+        if disjoint:
+            items = disjoint
     return _select_rotated(
         items,
         lane=lane_obj.value,
@@ -162,11 +199,21 @@ def gate_batches_for_validator(
     validator_hotkey: str = "",
     **kwargs: Any,
 ) -> list[tuple[torch.Tensor, torch.Tensor]]:
-    """Separate rotated subset for the merge gate (D6/L4)."""
+    """Disjoint rotated subset for the merge gate whenever pool > DT_HOLDOUT_N (D6/L4/F13)."""
+    exclude: set[Path] | None = None
+    try:
+        scoring_items = load_sealed_holdout_items(
+            lane, round_index=round_index, validator_hotkey=validator_hotkey,
+        )
+        if scoring_items:
+            exclude = {it.path for it in scoring_items}
+    except Exception:  # noqa: BLE001
+        exclude = None
     return holdout_batches_for_validator(
         lane,
         round_index=int(round_index) + 1_000_003,
         validator_hotkey=validator_hotkey,
+        exclude_paths=exclude,
         **kwargs,
     )
 
@@ -181,6 +228,7 @@ def holdout_batches_for_validator(
     allow_synthetic: bool = True,
     holdout_seed: int = 99,
     validator_hotkey: str = "",
+    exclude_paths: set[Path] | None = None,
 ) -> list[tuple[torch.Tensor, torch.Tensor]]:
     """Validator-only batches rotated with this validator's private secret + hotkey (L4)."""
     from honmono.dt.constants import DT_HOLDOUT_SIZE
@@ -188,7 +236,10 @@ def holdout_batches_for_validator(
     lane_obj = Lane.parse(lane)
     size = int(DT_HOLDOUT_SIZE if size is None else size)
     items = load_sealed_holdout_items(
-        lane_obj, round_index=round_index, validator_hotkey=validator_hotkey,
+        lane_obj,
+        round_index=round_index,
+        validator_hotkey=validator_hotkey,
+        exclude_paths=exclude_paths,
     )
     if items:
         secret = (

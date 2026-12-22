@@ -12,7 +12,12 @@ from dataclasses import dataclass
 import torch
 import torch.nn.functional as F
 
-from honmono.dt.constants import DT_SCORE_BETA, DT_SCORE_MASK_WEIGHT, DT_SCORE_MCC_WEIGHT
+from honmono.dt.constants import (
+    DT_CLIP_NORM,
+    DT_SCORE_BETA,
+    DT_SCORE_MASK_WEIGHT,
+    DT_SCORE_MCC_WEIGHT,
+)
 from honmono.dt.state import GlobalState
 from honmono.dt.update import WeightUpdate
 from honmono.scoring.metrics import false_alarm_rate, mcc
@@ -37,16 +42,40 @@ class ContributionScore:
         return float(self.mcc_delta)
 
 
+def _clip_delta_for_scoring(
+    delta: dict[str, torch.Tensor],
+    max_norm: float = DT_CLIP_NORM,
+) -> dict[str, torch.Tensor]:
+    """Clip delta L2 norm before scoring so enlarging an update cannot inflate its score."""
+    import math
+
+    if float(max_norm) <= 0.0:
+        return delta
+    parts = [
+        float(delta[k].detach().cpu().double().pow(2).sum().item())
+        for k in sorted(delta)
+        if not k.endswith("num_batches_tracked")
+    ]
+    norm = math.fsum(parts) ** 0.5
+    if norm <= float(max_norm) or norm <= 0.0:
+        return delta
+    scale = float(max_norm) / float(norm)
+    return {k: (v.float() * scale).contiguous() for k, v in delta.items()}
+
+
 def _apply_delta(
     weights: dict[str, torch.Tensor],
     delta: dict[str, torch.Tensor],
     scale: float,
+    *,
+    clip_norm: float = DT_CLIP_NORM,
 ) -> dict[str, torch.Tensor]:
+    clipped = _clip_delta_for_scoring(delta, max_norm=clip_norm)
     out = {}
     for key, base in weights.items():
-        if key not in delta:
+        if key not in clipped:
             raise ValueError(f"delta missing key {key}")
-        out[key] = (base.float() + float(scale) * delta[key].float()).contiguous()
+        out[key] = (base.float() + float(scale) * clipped[key].float()).contiguous()
     return out
 
 

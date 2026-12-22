@@ -13,9 +13,9 @@ from typing import Any
 @dataclass
 class PeerState:
     hotkey: str
-    mu: float = 25.0  # skill mean
+    mu: float = 25.0  # skill mean (diagnostic tracking)
     sigma: float = 8.333
-    binary_ma: float = 0.5
+    binary_ma: float = 1.0  # F5: newcomers start at full participation on Day 1
     sync_score: float = 1.0
     poc_mu: float = 1.0
     last_active_round: int = -1
@@ -30,17 +30,21 @@ def update_openskill(
     peers: dict[str, PeerState],
     ranked_hotkeys: list[str],
     *,
+    scores: dict[str, float] | None = None,
     k: float = 1.0,
     sigma_decay: float = 0.995,
 ) -> None:
-    """Pairwise OpenSkill-lite: for each i ranked above j, nudge μ by logistic.
+    """Pairwise OpenSkill-lite: for each i strictly ranked above j, nudge μ by logistic.
 
-    Higher rank index = worse. Updates mu in place; gently shrinks sigma.
+    Higher rank index = worse. Equal scores are treated as ties (zero nudge, F5).
+    Updates mu in place; gently shrinks sigma.
     """
     ranked = [hk for hk in ranked_hotkeys if hk in peers]
     for i, hi in enumerate(ranked):
         for j in range(i + 1, len(ranked)):
             hj = ranked[j]
+            if scores is not None and abs(float(scores.get(hi, 0.0)) - float(scores.get(hj, 0.0))) <= 1e-12:
+                continue
             pi = peers[hi]
             pj = peers[hj]
             diff = float(pi.mu) - float(pj.mu)
@@ -144,26 +148,27 @@ def _close(a: float, b: float, *, atol: float, rtol: float) -> bool:
 
 
 def poc_ratio(score_on_assigned: float, score_on_random: float) -> float:
-    """Prefer higher improvement on assigned shard; clamp to ``[0, 1]`` gate."""
+    """Pass/fail Proof-of-Compute check (F14).
+
+    Returns ``1.0`` when the update improves BOTH the miner's assigned shard and
+    other shards (proving real compute without overfitting), and ``0.0`` when it
+    fails to improve its assigned shard or degrades other shards.
+    """
     a = float(score_on_assigned)
     r = float(score_on_random)
-    if a <= 0.0:
+    if a <= 0.0 or r <= 0.0:
         return 0.0
-    # A drop on other data is a fall, not a perfect PoC ratio (D8).
-    if r <= 0.0:
-        return 0.0
-    ratio = a / (a + r)
-    return max(0.0, min(1.0, ratio))
+    return 1.0
 
 
 def poc_weight(poc_mu: float, *, floor: float | None = None) -> float:
-    """Map PoC ratio in [0, 1] into a soft multiplier [floor, 1.0] (V7)."""
+    """Map PoC pass/fail in [0, 1] into multiplier [floor, 1.0] (V7/F14)."""
     from honmono.dt.constants import DT_POC_FLOOR
 
     base = float(DT_POC_FLOOR if floor is None else floor)
     base = max(0.0, min(1.0, base))
     val = max(0.0, min(1.0, float(poc_mu)))
-    return base + (1.0 - base) * val
+    return 1.0 if val >= 0.5 else base
 
 
 def final_score(peer: PeerState) -> float:
@@ -203,16 +208,20 @@ def apply_slashes(
     inactive_windows: int = 0,
     bad_sync: bool = False,
 ) -> None:
-    """Templar-ish slashes: miss ~0.75, inactive 0.25/window, bad sync 0.75."""
+    """Apply configured participation/rating decay once per missed window (F7)."""
+    from honmono.dt.constants import DT_SLASH_INACTIVE, DT_SLASH_MISS
+
+    miss_factor = max(0.0, min(1.0, float(DT_SLASH_MISS)))
+    inactive_keep = max(0.0, min(1.0, 1.0 - float(DT_SLASH_INACTIVE)))
     if missed_put:
-        peer.binary_ma = float(peer.binary_ma) * 0.75
+        peer.binary_ma = float(peer.binary_ma) * miss_factor
     windows = max(0, int(inactive_windows))
     if windows:
-        peer.binary_ma = float(peer.binary_ma) * (0.75 ** windows)
+        peer.binary_ma = float(peer.binary_ma) * (inactive_keep ** windows)
         peer.mu = float(peer.mu) * (0.95 ** windows)
     if bad_sync:
-        peer.sync_score = float(peer.sync_score) * 0.75
-        peer.binary_ma = float(peer.binary_ma) * 0.75
+        peer.sync_score = float(peer.sync_score) * miss_factor
+        peer.binary_ma = float(peer.binary_ma) * miss_factor
 
 
 def _looks_like_peers(mapping: dict[str, Any]) -> bool:
@@ -267,7 +276,7 @@ def gauntlet_payout(
             peers[hk] = PeerState(hotkey=hk)
 
     if update_ratings:
-        update_openskill(peers, ranked)
+        update_openskill(peers, ranked, scores=contribution_scores)
         for hk, score in contribution_scores.items():
             peer = peers.setdefault(hk, PeerState(hotkey=hk))
             update_binary_ma(peer, score)
@@ -287,9 +296,10 @@ def gauntlet_payout(
             if round_index is not None:
                 peers[hk].last_active_round = int(round_index)
 
-    # 1) Admit: positive LossScore + sync/MA gates (V7: PoC is a soft weight, not a cliff gate).
-    # 2) Select top-K by LossScore (who helped the model most).
-    # 3) Weight those winners by OpenSkill final_score (Templar-faithful).
+    # 1) Admit: positive LossScore + sync/MA gates (V7/F14: PoC is a pass/fail gate).
+    # 2) Select top-K by LossScore (who helped the model most; ties included fairly).
+    # 3) Pay directly from THIS window's contribution score * participation * sync * PoC (F5)
+    #    so new miners earn full merit pay on Day 1 with zero 4-week ramp or hotkey bias.
     admitted: dict[str, float] = {}
     for hk, score in contribution_scores.items():
         peer = peers[hk]
@@ -308,16 +318,12 @@ def gauntlet_payout(
     eligible: dict[str, float] = {}
     for hk, score in admitted.items():
         peer = peers[hk]
-        rating = final_score(peer)
-        if rating > 0.0:
-            eligible[hk] = float(rating) * (1.0 + float(score))
-        else:
-            eligible[hk] = (
-                float(score)
-                * float(peer.binary_ma)
-                * float(peer.sync_score)
-                * poc_weight(peer.poc_mu)
-            )
+        eligible[hk] = (
+            float(score)
+            * float(peer.binary_ma)
+            * float(peer.sync_score)
+            * poc_weight(peer.poc_mu)
+        )
 
     raw = {hk: eligible.get(hk, 0.0) for hk in contribution_scores}
     return power_normalize(raw, power=power, top_k=None)

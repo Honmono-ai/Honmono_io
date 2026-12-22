@@ -175,7 +175,12 @@ def fetch_allowlist_from_api(*, timeout: float = 10.0) -> Allowlist | None:
             log.warning("allowlist fetch %s → %s %s", url, code, text)
             return None
         data = resp.json()
-        mode = str(data.get("mode") or "open").lower()
+        if not isinstance(data, dict):
+            log.warning("allowlist fetch non-object payload")
+            return None
+        # F9: NEVER default a missing mode field to "open" — fail closed / keep cached list.
+        raw_mode = data.get("mode")
+        mode = str(raw_mode).strip().lower() if isinstance(raw_mode, str) else ""
         keys = {str(x).strip() for x in (data.get("hotkeys") or []) if str(x).strip()}
         if mode == "open":
             al = Allowlist(mode="open", source=f"api:{url}")
@@ -183,7 +188,7 @@ def fetch_allowlist_from_api(*, timeout: float = 10.0) -> Allowlist | None:
             # Empty allow is intentional lock; empty deny ≈ open (no denials).
             al = Allowlist(hotkeys=keys, mode=mode, source=f"api:{url}")
         else:
-            log.warning("allowlist fetch unknown mode %r", mode)
+            log.warning("allowlist fetch missing/unknown mode %r — refusing fail-open (F9)", raw_mode)
             return None
         cache = _default_path()
         if cache is not None:

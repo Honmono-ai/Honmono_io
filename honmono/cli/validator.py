@@ -22,7 +22,11 @@ def _add_common_flags(p: argparse.ArgumentParser) -> None:
     p.add_argument("--name", default=DEFAULT_CONTAINER_NAME, help="Docker container name")
     p.add_argument("--env-file", default="/opt/honmono-validator/.env", help="path to validator .env file")
     p.add_argument("--data-dir", default="/var/lib/honmono", help="host data dir (state + holdout)")
-    p.add_argument("--wallet-dir", default="/var/lib/honmono/wallets", help="host wallets dir (ro)")
+    p.add_argument(
+        "--wallet-dir",
+        default="/opt/honmono-validator/wallets",
+        help="host wallets dir (ro; must be outside --data-dir)",
+    )
     p.add_argument("--wallet.name", dest="wallet_name", default="", help="override HONMONO_WALLET_NAME")
     p.add_argument("--wallet.hotkey", dest="wallet_hotkey", default="", help="override HONMONO_WALLET_HOTKEY")
     p.add_argument("--netuid", type=int, default=None, help="override HONMONO_NETUID (default baked 140)")
@@ -37,7 +41,7 @@ def _cfg_from_args(args: argparse.Namespace, *, detach: bool = True) -> Validato
         container_name=str(getattr(args, "name", DEFAULT_CONTAINER_NAME)),
         env_file=Path(str(getattr(args, "env_file", "/opt/honmono-validator/.env"))),
         data_dir=Path(str(getattr(args, "data_dir", "/var/lib/honmono"))),
-        wallet_dir=Path(str(getattr(args, "wallet_dir", "/var/lib/honmono/wallets"))),
+        wallet_dir=Path(str(getattr(args, "wallet_dir", "/opt/honmono-validator/wallets"))),
         memory=str(getattr(args, "memory", "") or ""),
         cpus=str(getattr(args, "cpus", "") or ""),
         eval_threads=getattr(args, "eval_threads", None),

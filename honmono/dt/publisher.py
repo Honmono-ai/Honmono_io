@@ -276,6 +276,24 @@ def verify_api_global_entry(
                 owner_sig,
                 allow_dev=allow_dev,
             ):
+                # F10: Make any owner-only override loudly visible when not backed by validator quorum.
+                if not pin_backed_by_peers(
+                    entry,
+                    lane=lane_s,
+                    round_index=api_round,
+                    digest=api_digest,
+                    quorum=quorum,
+                    stake_by_hotkey=stake_by_hotkey,
+                    validator_permits=validator_permits,
+                    allow_dev=allow_dev,
+                ):
+                    log.warning(
+                        "OWNER OVERRIDE: accepted owner-signed global lane=%s round=%s digest=%s… "
+                        "without validator quorum backing (F10)",
+                        lane_s,
+                        api_round,
+                        api_digest[:16],
+                    )
                 return api_round, api_digest
         except Exception:  # noqa: BLE001
             pass
@@ -463,8 +481,17 @@ def execute_quorum_publish(
     require_signed: bool = True,
     allow_dev: bool = False,
     run_smoke: bool = True,
+    allow_drop_missing: bool = True,
 ) -> dict[str, Any]:
-    """Auditable Option 1 publisher: verify quorum receipts, merge verified deltas, smoke-test, push HF."""
+    """Auditable Option 1 publisher: verify quorum receipts, merge verified deltas, smoke-test, push HF.
+
+    F3 hardening:
+    - Isolates remote update downloads into a clean temp workspace per run so stale cached
+      files on disk never poison or halt a publish.
+    - When ``allow_drop_missing=True`` and a miner deletes its update after scoring, drops
+      the missing hotkey deterministically and merges the remaining verified updates instead
+      of letting one griefer stall the entire lane.
+    """
     from honmono.dt.admission import tensors_digest
     from honmono.dt.aggregate import aggregate_updates
     from honmono.dt.determinism import pin_determinism
@@ -525,43 +552,86 @@ def execute_quorum_publish(
 
     updates = []
     hotkeys = []
-    for hk in sorted(used):
-        up_dir = store._update_dir(lane_obj.value, int(round_index), hk)  # noqa: SLF001
-        if not up_dir.is_dir():
-            repo = repos_map.get(hk, "")
-            if not repo:
-                raise FileNotFoundError(f"missing local update and update_repo for {hk}")
-            puller = hf if hf is not None else HfDtStore(store, repo=repo, token=None)
-            pulled = puller.pull_update_from_repo(
-                repo,
-                lane_obj.value,
-                int(round_index),
-                hk,
-                expected_weights_bytes=expected_bytes,
-            )
-            if pulled is None:
-                raise FileNotFoundError(f"failed to pull agreed update for {hk} from {repo}")
-            up_dir = pulled
-        upd = load_update(up_dir)
-        if (upd.manifest.hotkey or "").strip() != hk:
-            raise ValueError(f"manifest hotkey mismatch for {hk}")
-        # F4: Refuse stale-parent updates from entering the published merge.
-        if parent_digest and (upd.manifest.global_digest or "").strip().lower() != parent_digest:
-            raise ValueError(f"stale parent global_digest for {hk}")
-        want_dig = want_digests.get(hk)
-        if want_dig and tensors_digest(upd.tensors).lower() != want_dig:
-            raise ValueError(f"tensor digest mismatch for {hk}")
-        updates.append(upd)
-        hotkeys.append(hk)
-
+    dropped_missing: list[str] = []
     with tempfile.TemporaryDirectory(prefix="honmono-pub-") as tmp:
+        # F3: Fresh per-run scratch store for remote pulls so old local files never cause collisions.
+        scratch_store = FileStore(Path(tmp) / "scratch")
+        for hk in sorted(used):
+            up_dir: Path | None = None
+            local_cand = store._update_dir(lane_obj.value, int(round_index), hk)  # noqa: SLF001
+            if local_cand.is_dir():
+                try:
+                    cand_upd = load_update(local_cand)
+                    want_dig = want_digests.get(hk)
+                    if not want_dig or tensors_digest(cand_upd.tensors).lower() == want_dig:
+                        up_dir = local_cand
+                except Exception:  # noqa: BLE001
+                    up_dir = None
+            if up_dir is None:
+                repo = repos_map.get(hk, "")
+                if repo:
+                    try:
+                        puller = HfDtStore(
+                            scratch_store, repo=repo, token=(hf_token or None),
+                        )
+                        pulled = puller.pull_update_from_repo(
+                            repo,
+                            lane_obj.value,
+                            int(round_index),
+                            hk,
+                            expected_weights_bytes=expected_bytes,
+                        )
+                        if pulled is not None and pulled.is_dir():
+                            up_dir = pulled
+                    except Exception as exc:  # noqa: BLE001
+                        log.warning(
+                            "publisher failed to pull update lane=%s r%s hk=%s from %s: %s",
+                            lane_obj.value, round_index, hk[:12], repo, exc,
+                        )
+                        up_dir = None
+            if up_dir is None:
+                if allow_drop_missing:
+                    log.warning(
+                        "publisher dropping missing/deleted update lane=%s r%s hk=%s (F3)",
+                        lane_obj.value, round_index, hk[:12],
+                    )
+                    dropped_missing.append(hk)
+                    continue
+                raise FileNotFoundError(f"failed to load agreed update for {hk}")
+            try:
+                upd = load_update(up_dir)
+                if (upd.manifest.hotkey or "").strip() != hk:
+                    raise ValueError(f"manifest hotkey mismatch for {hk}")
+                if parent_digest and (upd.manifest.global_digest or "").strip().lower() != parent_digest:
+                    raise ValueError(f"stale parent global_digest for {hk}")
+                want_dig = want_digests.get(hk)
+                if want_dig and tensors_digest(upd.tensors).lower() != want_dig:
+                    raise ValueError(f"tensor digest mismatch for {hk}")
+            except ValueError:
+                if allow_drop_missing:
+                    log.warning(
+                        "publisher dropping invalid/tampered update lane=%s r%s hk=%s (F3)",
+                        lane_obj.value, round_index, hk[:12],
+                    )
+                    dropped_missing.append(hk)
+                    continue
+                raise
+            updates.append(upd)
+            hotkeys.append(hk)
+
+        if not updates:
+            raise FileNotFoundError(
+                f"no valid agreed updates available for {lane_obj.value} r{round_index} "
+                f"(missing={dropped_missing})"
+            )
+
         agg_out = Path(tmp) / "next"
         result = aggregate_updates(
             parent_state,
             updates,
             [],
             out=agg_out,
-            allow_hotkeys=set(used),
+            allow_hotkeys=set(hotkeys),
             hotkeys=hotkeys,
             score_override=scores_map,
             round_scores=True,
@@ -587,5 +657,7 @@ def execute_quorum_publish(
             "hf_uri": hf_uri,
             "merge_digest": merge_digest,
             "proposers": proposers,
+            "used": list(result.used),
+            "dropped_missing": dropped_missing,
             "receipts": [r.to_dict() for r in agreeing],
         }

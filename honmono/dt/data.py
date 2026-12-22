@@ -59,6 +59,7 @@ def training_batches_for_miner(
     size: int = 512,
     allow_synthetic: bool = True,
     include_masks: bool = True,
+    window_index: int = 0,
 ) -> list[tuple]:
     """Prefer real mixed corpora; optional synthetic fallback for CI."""
     from honmono.dt.datasets import prefer_real_data
@@ -66,7 +67,10 @@ def training_batches_for_miner(
     items = real_items_for_lane(lane, uid=uid, round_index=round_index)
     if items:
         batches = batches_from_items(
-            items, batch_size=batch_size, size=size, seed=uid + round_index * 17,
+            items,
+            batch_size=batch_size,
+            size=size,
+            seed=int(uid) + int(round_index) * 17 + int(window_index) * 1_009,
             include_masks=include_masks,
         )
         if batches:
@@ -74,7 +78,11 @@ def training_batches_for_miner(
     if prefer_real_data() or not allow_synthetic:
         raise FileNotFoundError("no real training batches available")
     return synthetic_task_batches(
-        lane, n=4, batch=batch_size, size=min(size, 64), seed=uid + round_index,
+        lane,
+        n=4,
+        batch=batch_size,
+        size=min(size, 64),
+        seed=int(uid) + int(round_index) + int(window_index) * 31,
     )
 
 

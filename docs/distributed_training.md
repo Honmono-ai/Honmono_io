@@ -171,17 +171,21 @@ honmono dt serve-global --global …/r3 --lane scan --out manifest.json \
 ```
 
 Miner/validator windows auto-mirror to HF when the env repo is set
-(local `FileStore` stays the working cache). Aggregation uses optional
-trimmed-mean (`HONMONO_DT_TRIM_FRACTION`) and writes a `merge_digest` receipt
-so validators can compare consensus.
+(local `FileStore` stays the working cache). Aggregation clips each update's L2
+norm (`HONMONO_DT_CLIP_NORM`), merges the agreed top-K paid updates without
+dropping paid contributors, and writes a signed `merge_digest` receipt
+(including `params_digest`) so validators converge on consensus.
 
 ## Live (product)
 
 ```bash
-# Default mode is already distributed
-honmono validator run --state-dir ./dt-validator-state
-honmono dt miner-live --root ./dt-store --lane scan   # --uid optional (metagraph)
-honmono validator run   # DT windows only
+# Validators launch the hardened compiled Docker image:
+honmono validator run
+# Or with NVIDIA GPU:
+honmono validator run --gpu
+
+# Miners run directly from source:
+honmono dt miner-live --root ./dt-store --lane all    # --uid optional (resolved from metagraph)
 ```
 
 ## Phases

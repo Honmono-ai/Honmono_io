@@ -7,4 +7,4 @@ providers:
     disableDeletion: false
     updateIntervalSeconds: 30
     options:
-      path: /Users/user/Documents/docmodo/honmono-subnet/telemetry/grafana/dashboards
+      path: /etc/grafana/dashboards

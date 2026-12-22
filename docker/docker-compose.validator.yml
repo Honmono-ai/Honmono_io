@@ -21,7 +21,8 @@ x-validator-common: &validator-common
     - /tmp:rw,noexec,nosuid,size=2g
   volumes:
     - ${HONMONO_STATE_DIR:-/var/lib/honmono}:/var/lib/honmono
-    - ${HONMONO_WALLET_PATH:-~/.bittensor/wallets}:/wallets:ro
+    # Mount ONLY a hotkey-only wallet folder OUTSIDE /var/lib/honmono (never ~/.bittensor/wallets with coldkeys).
+    - ${HONMONO_WALLET_PATH:-/opt/honmono-validator/wallets}:/wallets:ro
   logging:
     driver: json-file
     options:

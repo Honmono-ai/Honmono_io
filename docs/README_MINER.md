@@ -15,11 +15,12 @@ Train Honmono's shared `doc_forensic` detector (`convnext_atto`) on `scan`, `pho
 
 ## Benefits & Advantages
 
+- **Fair Day-1 payouts:** New miners start at full participation (`binary_ma = 1.0`) and earn directly from each window's contribution score (top 10 paid, ties split evenly — no 4-week wait).
 - **Earn across all 3 lanes with one hotkey:** Multi-lane `dt2` packs `scan`, `photo`, and `digital` into one on-chain commitment slot. Each published lane pays 1/3 of validator weight — improving more lanes multiplies your payout.
 - **No custom model engineering:** Fixed 3.7M-parameter `doc_forensic` architecture. Focus purely on data quality and training.
 - **Low hardware barrier:** Runs on CPU (~16 GB RAM); GPU (`HONMONO_DT_DEVICE=cuda`) is optional.
-- **Protected work:** Commit–reveal hides your update until the put deadline; pairwise (`≥0.90`) and subspace (`≥0.965`) anti-copy plus stalled-round checks block copiers.
-- **Commercial-ready data path:** Built-in commercial loader (`commercial/{lane}`) and CC0 generator keep mainnet training compliant.
+- **Protected work:** Commit–reveal stops committing 4 blocks before the deadline and snapshots exact committed files for reveal; pairwise (`≥0.90`) and subspace (`≥0.965`) anti-copy plus stalled-round checks (excluding your own updates) block copiers.
+- **Commercial-ready data path:** Built-in commercial loader (`commercial/{lane}`) and seeded CC0 generator keep mainnet training compliant and distinct across miners.
 
 ## Requirements
 
@@ -97,9 +98,14 @@ HONMONO_DT_ALLOW_SYNTHETIC=0
 
 ### Step 4 — Mount training data
 
+Always load `.env` into your shell first (`set -a; source .env; set +a`) and pass a **unique random `--seed`** so your generated pages do not duplicate another miner's pages (F6):
+
 ```bash
-# Mainnet (commercially cleared data + official dataset access):
-python scripts/generate_commercial_corpora.py --root "$HONMONO_DATA_ROOT" --per-class 64
+set -a && source .env && set +a
+
+# Mainnet (commercially cleared data + unique per-miner seed + official dataset access):
+MINER_SEED=$(python3 -c 'import secrets; print(secrets.randbelow(10**9))')
+python scripts/generate_commercial_corpora.py --root "$HONMONO_DATA_ROOT" --per-class 64 --seed "$MINER_SEED"
 # Place your training dataset / official Idiap Zenodo FantasyID open split under "$HONMONO_DATA_ROOT"
 
 # Testnet / research only (optional non-commercial packs):
@@ -116,6 +122,8 @@ honmono dt datasets --lane digital
 ```bash
 honmono dt doctor --miner --live
 ```
+
+Miners do **not** need a validator API token; `dt doctor --miner --live` checks your HF repo + `HONMONO_DT_MINER_HF_TOKEN`, data root, chain reachability, and public allowlist approval status (`GET /v1/dt/allowlist/status`).
 
 ### Step 6 — Start the miner
 

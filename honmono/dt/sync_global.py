@@ -158,19 +158,27 @@ def preferred_global_from_chain(chain: Any, lane: Lane | str):
                 stake_map = None
                 permits = None
 
-            verified = verify_api_global_entry(
-                entry,
-                lane=lane_s,
-                owner_hotkey=owner,
-                quorum=DT_MERGE_QUORUM,
-                stake_by_hotkey=stake_map,
-                validator_permits=permits,
-                allow_dev=is_offline,
-            )
-            if verified is not None:
-                api_round, api_digest = verified
-                if chain_ann is None or api_round > int(chain_ann.round_index):
-                    return DtGlobalCommitment.for_global(lane_s, api_round, api_digest)
+            # F10: On live chains, NEVER accept validator-signed API globals when the
+            # validator permit list could not be read from the metagraph.
+            if not is_offline and permits is None:
+                log.warning(
+                    "skipping API global for %s: metagraph validator_permits unavailable (F10)",
+                    lane_s,
+                )
+            else:
+                verified = verify_api_global_entry(
+                    entry,
+                    lane=lane_s,
+                    owner_hotkey=owner,
+                    quorum=DT_MERGE_QUORUM,
+                    stake_by_hotkey=stake_map,
+                    validator_permits=permits,
+                    allow_dev=is_offline,
+                )
+                if verified is not None:
+                    api_round, api_digest = verified
+                    if chain_ann is None or api_round > int(chain_ann.round_index):
+                        return DtGlobalCommitment.for_global(lane_s, api_round, api_digest)
     except Exception:  # noqa: BLE001
         pass
 

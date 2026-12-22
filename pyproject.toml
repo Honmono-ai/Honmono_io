@@ -44,6 +44,7 @@ include = ["honmono*"]
 
 [tool.setuptools.package-data]
 honmono = [
+    "backbone/package/*",
     "starter/*/*.py",
     "starter/*/*.md",
     "starter/*/package/*",

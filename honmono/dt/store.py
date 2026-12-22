@@ -152,17 +152,36 @@ class FileStore:
         round_index: int,
         window: int,
         *,
-        digests: list[str],
-        projections: list[list[float]],
+        digests: list[str] | dict[str, str],
+        projections: list[list[float]] | dict[str, list[float]],
     ) -> Path:
-        """Persist revealed update sketches for a window so stalled-round copies are caught (V9)."""
+        """Persist revealed update sketches with hotkey attribution for stalled-round anti-copy (V9/F3)."""
         dest = self.root / "round_sketches" / lane / f"r{int(round_index)}"
         dest.mkdir(parents=True, exist_ok=True)
         path = dest / f"w{int(window)}.json"
+        entries: list[dict[str, Any]] = []
+        if isinstance(digests, dict) or isinstance(projections, dict):
+            dig_map = dict(digests) if isinstance(digests, dict) else {}
+            proj_map = dict(projections) if isinstance(projections, dict) else {}
+            all_hks = sorted(set(dig_map) | set(proj_map))
+            for hk in all_hks:
+                entries.append(
+                    {
+                        "hotkey": str(hk),
+                        "digest": str(dig_map.get(hk, "")),
+                        "projection": [float(x) for x in (proj_map.get(hk) or [])],
+                    }
+                )
+            flat_digests = [e["digest"] for e in entries if e["digest"]]
+            flat_projs = [e["projection"] for e in entries if e["projection"]]
+        else:
+            flat_digests = [str(d) for d in digests]
+            flat_projs = [[float(x) for x in p] for p in projections]
         payload = {
             "window": int(window),
-            "digests": list(digests),
-            "projections": projections,
+            "digests": flat_digests,
+            "projections": flat_projs,
+            "entries": entries,
         }
         path.write_text(json.dumps(payload), encoding="utf-8")
         return path
@@ -190,6 +209,120 @@ class FileStore:
             except (ValueError, TypeError, json.JSONDecodeError):
                 continue
         return digests, projections
+
+    def get_prior_round_sketches_by_hotkey(
+        self, lane: str, round_index: int, *, before_window: int,
+    ) -> list[tuple[str, str, list[float]]]:
+        """Load ``(hotkey, digest, projection)`` tuples from earlier windows of this round (F3).
+
+        Enables anti-copy to ignore a miner's own earlier stalled-round updates while still
+        blocking copies of other miners' updates.
+        """
+        dest = self.root / "round_sketches" / lane / f"r{int(round_index)}"
+        if not dest.is_dir():
+            return []
+        out: list[tuple[str, str, list[float]]] = []
+        for path in sorted(dest.glob("w*.json")):
+            try:
+                data = json.loads(path.read_text(encoding="utf-8"))
+                w = int(data.get("window", -1))
+                if w >= int(before_window):
+                    continue
+                entries = data.get("entries")
+                if isinstance(entries, list) and entries:
+                    for e in entries:
+                        if not isinstance(e, dict):
+                            continue
+                        hk = str(e.get("hotkey") or "")
+                        dig = str(e.get("digest") or "")
+                        proj = [float(x) for x in (e.get("projection") or [])]
+                        if dig or proj:
+                            out.append((hk, dig, proj))
+                else:
+                    # Legacy unattributed sketches (backward compatibility)
+                    digs = [str(d) for d in (data.get("digests") or [])]
+                    projs = [
+                        [float(x) for x in p]
+                        for p in (data.get("projections") or [])
+                        if isinstance(p, list) and p
+                    ]
+                    n = max(len(digs), len(projs))
+                    for i in range(n):
+                        out.append(
+                            ("", digs[i] if i < len(digs) else "", projs[i] if i < len(projs) else [])
+                        )
+            except (ValueError, TypeError, json.JSONDecodeError):
+                continue
+        return out
+
+    def put_round_winner_sketches(
+        self,
+        lane: str,
+        round_index: int,
+        *,
+        digests: dict[str, str],
+        projections: dict[str, list[float]],
+    ) -> Path:
+        """Persist winning update sketches for round ``r`` so replaying them on ``r+1`` is caught."""
+        dest = self.root / "round_winners" / lane
+        dest.mkdir(parents=True, exist_ok=True)
+        path = dest / f"r{int(round_index)}.json"
+        entries = [
+            {
+                "hotkey": str(hk),
+                "digest": str(digests.get(hk, "")),
+                "projection": [float(x) for x in (projections.get(hk) or [])],
+            }
+            for hk in sorted(set(digests) | set(projections))
+        ]
+        path.write_text(
+            json.dumps({"round": int(round_index), "entries": entries}), encoding="utf-8",
+        )
+        return path
+
+    def get_prev_round_winner_sketches(
+        self, lane: str, round_index: int,
+    ) -> list[tuple[str, str, list[float]]]:
+        """Load winning sketches from ``round_index - 1`` to block cross-round replays."""
+        if int(round_index) <= 0:
+            return []
+        path = self.root / "round_winners" / lane / f"r{int(round_index) - 1}.json"
+        if not path.is_file():
+            return []
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+        except (ValueError, TypeError, json.JSONDecodeError):
+            return []
+        out: list[tuple[str, str, list[float]]] = []
+        for e in data.get("entries") or []:
+            if not isinstance(e, dict):
+                continue
+            hk = str(e.get("hotkey") or "")
+            dig = str(e.get("digest") or "")
+            proj = [float(x) for x in (e.get("projection") or [])]
+            if dig or proj:
+                out.append((hk, dig, proj))
+        return out
+
+    def put_committed_update(
+        self, lane: str, round_index: int, hotkey: str, src_dir: Path,
+    ) -> Path:
+        """Snapshot the exact files of the last on-chain committed update (F2)."""
+        safe = re.sub(r"[^A-Za-z0-9._-]+", "_", hotkey)[:96] or "unknown"
+        dest = self.root / "miner" / "committed" / lane / f"r{int(round_index)}" / safe
+        if dest.exists():
+            shutil.rmtree(dest)
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copytree(src_dir, dest)
+        return dest
+
+    def get_committed_update(
+        self, lane: str, round_index: int, hotkey: str,
+    ) -> Path | None:
+        """Return snapshot dir of the last on-chain committed update if present (F2)."""
+        safe = re.sub(r"[^A-Za-z0-9._-]+", "_", hotkey)[:96] or "unknown"
+        dest = self.root / "miner" / "committed" / lane / f"r{int(round_index)}" / safe
+        return dest if dest.is_dir() else None
 
     def miner_commit_state(self, hotkey: str, window: int) -> dict[str, Any]:
         """Shared multi-lane commit state for one hotkey in one window (V3)."""

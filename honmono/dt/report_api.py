@@ -41,9 +41,11 @@ def _http_client() -> Any:
 
 
 def _api_base() -> str | None:
+    # Unified URL priority with allowlist.py (HONMONO_API_URL first, then HONMONO_REPORT_URL)
+    # so receipts, reports, and allowlist never silently talk to two different servers.
     base = (
-        os.environ.get("HONMONO_REPORT_URL")
-        or os.environ.get("HONMONO_API_URL")
+        os.environ.get("HONMONO_API_URL")
+        or os.environ.get("HONMONO_REPORT_URL")
         or ""
     ).strip().rstrip("/")
     if not base:
@@ -241,11 +243,14 @@ def pull_dt_receipts(
             timeout=10.0,
         )
         if resp is None or resp.status_code >= 400:
+            code = getattr(resp, "status_code", "?")
+            log.warning("dt receipts pull %s → %s", url, code)
             return []
         data = resp.json()
         items = data.get("receipts") if isinstance(data, dict) else data
         return [x for x in (items or []) if isinstance(x, dict)]
-    except Exception:  # noqa: BLE001
+    except Exception as exc:  # noqa: BLE001
+        log.warning("dt receipts pull failed (%s): %s", url, exc)
         return []
 
 

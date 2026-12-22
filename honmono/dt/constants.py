@@ -141,6 +141,12 @@ DT_GLOBAL_VERIFY_ATOL: Final[float] = _env_float("HONMONO_DT_GLOBAL_VERIFY_ATOL"
 # Quota-safe miner commit cadence (V3: <=31 commits/epoch on Bittensor).
 DT_MIN_COMMIT_INTERVAL_BLOCKS: Final[int] = max(1, _env_int("HONMONO_DT_MIN_COMMIT_INTERVAL_BLOCKS", 30))
 DT_FINAL_COMMIT_BLOCKS: Final[int] = max(1, _env_int("HONMONO_DT_FINAL_COMMIT_BLOCKS", 15))
+# Safety buffer before put deadline so late commits never overwrite the last good slot (F2).
+DT_COMMIT_SAFETY_MARGIN_BLOCKS: Final[int] = max(
+    1, _env_int("HONMONO_DT_COMMIT_SAFETY_MARGIN_BLOCKS", 4),
+)
+# Hard bound on plausible per-window contribution scores to reject rogue outliers (F1).
+DT_MAX_PLAUSIBLE_SCORE: Final[float] = _env_float("HONMONO_DT_MAX_PLAUSIBLE_SCORE", 5.0)
 # Synthetic holdout only when explicitly enabled (CI / offline demos).
 DT_ALLOW_SYNTHETIC_HOLDOUT: Final[str] = _env("HONMONO_DT_ALLOW_SYNTHETIC", "0").lower()
 # ≥1 agreeing validator receipts before HF publish + set_weights.
@@ -156,3 +162,30 @@ UPDATE_WEIGHTS: Final[str] = "model.safetensors"
 DIGEST_FILE: Final[str] = "digest"
 
 MECHANISM_DT: Final[str] = "1.5.0-dt"
+
+
+def scoring_params_digest() -> str:
+    """Canonical SHA-256 fingerprint of all consensus-critical scoring & payout parameters (F16)."""
+    import hashlib
+    import json
+
+    params = {
+        "mechanism": MECHANISM_DT,
+        "score_beta": round(float(DT_SCORE_BETA), 8),
+        "score_mcc_weight": round(float(DT_SCORE_MCC_WEIGHT), 8),
+        "score_mask_weight": round(float(DT_SCORE_MASK_WEIGHT), 8),
+        "clip_norm": round(float(DT_CLIP_NORM), 8),
+        "median_scale": str(DT_MEDIAN_SCALE).lower() in {"1", "true", "yes", "on"},
+        "agg_lr": round(float(DT_AGG_LR), 8),
+        "power": round(float(DT_POWER), 8),
+        "paid_top": int(DT_PAID_TOP),
+        "one_per_coldkey": str(DT_ONE_PER_COLDKEY).lower() in {"1", "true", "yes", "on"},
+        "dup_cosine": round(float(DT_DUP_COSINE), 8),
+        "dup_subspace_cosine": round(float(DT_DUP_SUBSPACE_COSINE), 8),
+        "regression_eps": round(float(DT_REGRESSION_EPS), 8),
+        "score_decimals": int(DT_SCORE_DECIMALS),
+        "poc_floor": round(float(DT_POC_FLOOR), 8),
+        "max_plausible_score": round(float(DT_MAX_PLAUSIBLE_SCORE), 8),
+    }
+    raw = json.dumps(params, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    return hashlib.sha256(raw).hexdigest()[:32]

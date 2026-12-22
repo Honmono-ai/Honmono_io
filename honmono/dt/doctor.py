@@ -70,23 +70,31 @@ def run_dt_doctor(*, live: bool = False, miner: bool = False) -> dict[str, Any]:
 
     has_api_relay = bool(api_url and _api_tok())
     has_hf_token = bool((DT_HF_TOKEN or "").strip())
-    add(
-        "hf_token",
-        has_hf_token or has_api_relay,
-        (
-            "set (publisher write mode)"
-            if has_hf_token
-            else (
-                "read-only HF mode (receipts relayed via honmono-api; D12)"
-                if has_api_relay
+    if miner:
+        add(
+            "hf_token",
+            True,
+            "read-only global HF mode (miners push only to HONMONO_DT_MINER_HF_REPO)",
+            hard=False,
+        )
+    else:
+        add(
+            "hf_token",
+            has_hf_token or has_api_relay,
+            (
+                "set (publisher write mode)"
+                if has_hf_token
                 else (
-                    "HONMONO_DT_HF_TOKEN / HF_TOKEN unset "
-                    "(set token or configure HONMONO_API_URL + HONMONO_VALIDATOR_TOKEN)"
+                    "read-only HF mode (receipts relayed via honmono-api; D12)"
+                    if has_api_relay
+                    else (
+                        "HONMONO_DT_HF_TOKEN / HF_TOKEN unset "
+                        "(set token or configure HONMONO_API_URL + HONMONO_VALIDATOR_TOKEN)"
+                    )
                 )
-            )
-        ),
-        hard=bool(hf_repo) and not has_api_relay,
-    )
+            ),
+            hard=bool(hf_repo) and not has_api_relay,
+        )
 
     holdout_root = (DT_HOLDOUT_ROOT or "").strip()
     secret = (DT_HOLDOUT_SECRET or "").strip()
@@ -181,12 +189,21 @@ def run_dt_doctor(*, live: bool = False, miner: bool = False) -> dict[str, Any]:
 
     token = api_auth_token()
     add("api_url", bool(api), api or "HONMONO_API_URL unset")
-    add(
-        "api_token",
-        bool(token) or not api,
-        "set" if token else "validator/bootstrap token unset",
-        hard=bool(api),
-    )
+    if not miner:
+        add(
+            "api_token",
+            bool(token) or not api,
+            "set" if token else "validator/bootstrap token unset",
+            hard=bool(api),
+        )
+    else:
+        # F15: Miners do not hold a validator API token; HONMONO_API_URL is read-only for them.
+        add(
+            "api_token",
+            True,
+            "not required for miners (uses public read endpoints)",
+            hard=False,
+        )
     miner_repo = (os.environ.get("HONMONO_DT_MINER_HF_REPO") or "").strip()
     from honmono.chain.commitments import MAX_DT2_REPO_CHARS
 
@@ -205,6 +222,22 @@ def run_dt_doctor(*, live: bool = False, miner: bool = False) -> dict[str, Any]:
         ),
         hard=bool(miner),
     )
+    if miner and miner_repo:
+        miner_hf_token = (
+            os.environ.get("HONMONO_DT_MINER_HF_TOKEN")
+            or os.environ.get("HF_TOKEN")
+            or ""
+        ).strip()
+        add(
+            "miner_hf_token",
+            bool(miner_hf_token),
+            (
+                "set"
+                if miner_hf_token
+                else "HF_TOKEN / HONMONO_DT_MINER_HF_TOKEN unset (required to upload updates)"
+            ),
+            hard=True,
+        )
     if not miner:
         # Review 5 Low (V7): flag missing PoC training corpora on validators.
         from honmono.dt.datasets.registry import available_datasets, data_root
@@ -280,17 +313,54 @@ def run_dt_doctor(*, live: bool = False, miner: bool = False) -> dict[str, Any]:
 
     allow_detail = "skipped"
     allow_ok = True
-    try:
-        from honmono.dt.allowlist import resolve_allowlist
+    if miner:
+        # F15: Never tell a miner that the subnet allowlist is "open" simply because the
+        # miner lacks a validator token; query public allowlist status if live + API set.
+        allow_detail = "managed by API (miners do not sync full allowlist)"
+        if live and api:
+            try:
+                import httpx
 
-        al = resolve_allowlist()
-        allow_detail = f"mode={al.mode} keys={len(al.hotkeys)} source={al.source} active={al.active}"
-        if al.mode == "allow" and not al.hotkeys and al.source == "api-fail-closed":
+                hk = ""
+                try:
+                    from honmono.chain.wallet import load_hotkey_ss58
+
+                    wname = os.environ.get("HONMONO_WALLET_NAME", "default")
+                    whk = os.environ.get("HONMONO_WALLET_HOTKEY", "default")
+                    wpath = os.environ.get("HONMONO_WALLET_PATH")
+                    hk = load_hotkey_ss58(wname, whk, wpath) or ""
+                except Exception:  # noqa: BLE001
+                    hk = ""
+                if hk:
+                    r = httpx.get(
+                        f"{api.rstrip('/')}/v1/dt/allowlist/status",
+                        params={"hotkey": hk},
+                        timeout=8.0,
+                    )
+                    if r.status_code == 200:
+                        body = r.json()
+                        approved = bool(body.get("allowed"))
+                        mode_s = str(body.get("mode") or "unknown")
+                        allow_ok = approved
+                        allow_detail = (
+                            f"hotkey={hk[:12]}… allowed={approved} mode={mode_s}"
+                            if approved
+                            else f"hotkey={hk[:12]}… NOT yet approved (mode={mode_s})"
+                        )
+            except Exception:  # noqa: BLE001
+                pass
+    else:
+        try:
+            from honmono.dt.allowlist import resolve_allowlist
+
+            al = resolve_allowlist()
+            allow_detail = f"mode={al.mode} keys={len(al.hotkeys)} source={al.source} active={al.active}"
+            if al.mode == "allow" and not al.hotkeys and al.source == "api-fail-closed":
+                allow_ok = False
+                allow_detail += " — locked (API fail-closed)"
+        except Exception as exc:  # noqa: BLE001
             allow_ok = False
-            allow_detail += " — locked (API fail-closed)"
-    except Exception as exc:  # noqa: BLE001
-        allow_ok = False
-        allow_detail = f"error: {exc}"
+            allow_detail = f"error: {exc}"
     add("allowlist", allow_ok, allow_detail, hard=False)
 
     if live:

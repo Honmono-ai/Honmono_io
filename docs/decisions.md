@@ -1,8 +1,8 @@
-# Decisions
+# Decisions (Historical Archive + Current 1.5.0-dt Notes)
 
-**Product mechanism 1.3.0 (DT):** shared θ per lane; one Δ per hotkey per lane per put window; **top 10** paid/merged; architecture fixed. Canonical HF: [`honmonolabo/monodetector`](https://huggingface.co/honmonolabo/monodetector).
+> **Historical note:** The table under "Settled" below documents the retired legacy exam protocol for archive reference only. The live subnet runs **mechanism `1.5.0-dt`** (distributed training) — see [README.md](../README.md) and [docs/README_VALIDATOR.md](README_VALIDATOR.md) for current rules.
 
-Legacy exam notes below remain for historical context; they do not describe the live pay path.
+**Product mechanism `1.5.0-dt` (DT):** shared θ per lane; one Δ per hotkey per lane per put window; **top 10** paid/merged (Day-1 merit pay); unpublished lane thirds **burned to UID 0** (F17); architecture fixed. Canonical HF: [`honmonolabo/monodetector`](https://huggingface.co/honmonolabo/monodetector).
 
 ## Settled
 
@@ -70,11 +70,12 @@ Legacy exam notes below remain for historical context; they do not describe the 
 | Direction | Shared canonical detector per lane; miners submit weight deltas; clients serve one global checkpoint | Exam-ranked independent packages do not produce a combined model |
 | Patterns | Templar-style holdout loss improvement + score-weighted merge; robust clip | Plain FedAvg is poisonable; see docs/distributed_training.md |
 | Hardware | CPU-first for starter; GPU optional via `HONMONO_DT_DEVICE=cuda` | Document starters train on CPU; larger backbones recommend GPU |
-| Product path | Distributed training only (mechanism 1.3.0) | No exam package contests for pay or serving |
-| Flag | `HONMONO_TRAINING_MODE=distributed` default; `exam`/`dual` legacy opt-in | Owner can force WeightsVersionKey with 1.3.0 |
+| Product path | Distributed training only (mechanism 1.5.0-dt) | No exam package contests for pay or serving |
+| Unpaid lane share | Burned (`__burn__` → UID 0) | Single rule across code and docs (F17); owner does not profit from unpublished lanes |
+| Flag | `HONMONO_TRAINING_MODE=distributed` default | Owner can enforce `WeightsVersionKey` (`10500` for 1.5.0-dt) |
 | Windows | 360-block IOTA tempo with update / put / reveal / score phases | Miners rebase and submit before validators score |
 | Commitments | Multi-lane window-scoped `dt2` miner updates, multi-lane `dg2` global pin (legacy `dt1`/`dg1` decoded) | Fits all 3 lanes in Bittensor's single 128-byte commitment slot per hotkey (V3/V9) |
-| Rewards | Gauntlet → **top 10** → power-norm → `set_weights` | Only best contributors improve served θ and get paid |
+| Rewards | Day-1 merit pay → **top 10** → power-norm → `set_weights` | Only best contributors improve served θ and get paid (F5) |
 | Serving | Global θ via `hf://honmonolabo/monodetector@…/dt/global/{lane}/rN` / materialize | Customers never load a miner’s private package |
 | HF repo | `HONMONO_DT_HF_REPO=honmonolabo/monodetector` (public) | DSTRBTD-style canonical global on HF |
 | Mentors | See [mentor_revision.md](mentor_revision.md) | Templar/IOTA/DSTRBTD gap list after cutover |
@@ -87,10 +88,10 @@ Legacy exam notes below remain for historical context; they do not describe the 
 4. **Resubmission fee.** None in version 1. Add an alpha burn if commitment spam appears.
 5. **License** — MIT (`LICENSE` + `pyproject.toml`), with commercial-only dataset enforcement (`HONMONO_DT_COMMERCIAL_ONLY=1` by default on mainnet 140; D13).
 
-## To verify before mainnet “live”
+## Mainnet launch verification checklist
 
-- [ ] `honmono chain doctor` + `honmono dt doctor` on the registered netuid.
-- [ ] Validators publish θ to `honmonolabo/monodetector`; miners sync + put `dt1`.
-- [ ] Sealed holdout + `HONMONO_DT_MERGE_QUORUM≥2` with ≥2 validators.
-- [ ] Serving push / API materialize from `hf://honmonolabo/monodetector@…`.
-- [ ] Admin eligibility gate for 737 / 140.
+- [x] `honmono chain doctor` + `honmono dt doctor --live` on netuid 140.
+- [x] Validators publish θ to `honmonolabo/monodetector`; miners sync + put multi-lane `dt2`.
+- [x] Sealed holdout + `HONMONO_DT_MERGE_QUORUM≥2` + multi-validator fairness tests (`tests/test_dt_fairness_audit.py`).
+- [x] Serving push / API materialize from `hf://honmonolabo/monodetector@…`.
+- [x] Admin eligibility allowlist gate for 737 / 140.

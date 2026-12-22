@@ -15,7 +15,14 @@ from honmono.dt.train_local import train_local
 from honmono.dt.windows import WindowConfig, in_put_phase, window_index
 
 
-def _push_miner_update(store: FileStore, lane: str, round_index: int, hotkey: str) -> str:
+def _push_miner_update(
+    store: FileStore,
+    lane: str,
+    round_index: int,
+    hotkey: str,
+    *,
+    src_dir: Path | None = None,
+) -> str:
     """Upload a locally stored update to the miner-hosted repo (reveal)."""
     from honmono.dt.constants import DT_MINER_HF_REPO, DT_MINER_HF_TOKEN
     from honmono.dt.hf_store import HfDtStore
@@ -23,7 +30,7 @@ def _push_miner_update(store: FileStore, lane: str, round_index: int, hotkey: st
     miner_repo = (DT_MINER_HF_REPO or "").strip()
     if not miner_repo:
         return ""
-    src = store._update_dir(lane, int(round_index), hotkey)  # noqa: SLF001
+    src = Path(src_dir) if src_dir is not None else store._update_dir(lane, int(round_index), hotkey)  # noqa: SLF001
     if not src.is_dir():
         return ""
     miner_hf = HfDtStore(store, repo=miner_repo, token=DT_MINER_HF_TOKEN or None)
@@ -37,14 +44,29 @@ def reveal_miner_update(
     hotkey: str,
     round_index: int,
     expected_digest: str = "",
+    src_dir: Path | None = None,
 ) -> dict[str, Any]:
-    """After the put deadline, publish the committed update bytes (D7)."""
+    """After the put deadline, publish the EXACT committed update bytes (D7/F2)."""
+    from honmono.dt.update import compute_update_digest
+
     lane = Lane.parse(lane)
-    path = store._update_dir(lane.value, int(round_index), hotkey)  # noqa: SLF001
+    committed = store.get_committed_update(lane.value, int(round_index), hotkey)
+    if src_dir is not None and Path(src_dir).is_dir():
+        path = Path(src_dir)
+    elif committed is not None and committed.is_dir():
+        path = committed
+    else:
+        path = store._update_dir(lane.value, int(round_index), hotkey)  # noqa: SLF001
     if not path.is_dir():
         return {"status": "wait", "reason": "nothing_to_reveal", "round": int(round_index)}
     digest_file = path / "digest"
     digest = digest_file.read_text(encoding="utf-8").strip() if digest_file.is_file() else ""
+    try:
+        actual_digest = compute_update_digest(path, require_manifest=True)
+        if actual_digest:
+            digest = actual_digest
+    except Exception:  # noqa: BLE001
+        pass
     wanted = (expected_digest or "").strip()
     if wanted and digest and digest != wanted:
         return {
@@ -55,7 +77,9 @@ def reveal_miner_update(
             "expected_digest": wanted,
         }
     try:
-        hf_uri = _push_miner_update(store, lane.value, int(round_index), hotkey)
+        hf_uri = _push_miner_update(
+            store, lane.value, int(round_index), hotkey, src_dir=path,
+        )
     except Exception as exc:  # noqa: BLE001
         return {
             "status": "error",
@@ -80,13 +104,14 @@ def _allow_synthetic_train() -> bool:
     return raw in {"1", "true", "yes", "on"}
 
 
-def _training_batches(lane: Lane, uid: int, round_index: int):
+def _training_batches(lane: Lane, uid: int, round_index: int, *, window: int = 0):
     from honmono.dt.data import training_batches_for_miner
 
     return training_batches_for_miner(
         lane, uid=int(uid), round_index=int(round_index),
         batch_size=4, size=512, allow_synthetic=_allow_synthetic_train(),
         include_masks=True,
+        window_index=int(window),
     )
 
 
@@ -153,7 +178,7 @@ def run_miner_window(
         train_batches = batches
     else:
         try:
-            train_batches = _training_batches(lane, int(uid), round_index)
+            train_batches = _training_batches(lane, int(uid), round_index, window=widx)
         except FileNotFoundError:
             return {"status": "error", "reason": "no_training_data", "round": round_index}
 

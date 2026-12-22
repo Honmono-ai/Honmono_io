@@ -94,7 +94,7 @@ PAID_RANKS: Final[int] = 20
 RANK_DECAY: Final[float] = 0.8
 SMOOTHING_THIS: Final[float] = 0.7  # this competition's shares
 SMOOTHING_PREVIOUS: Final[float] = 0.3  # the previous competition's shares
-# One third each per the spec. An empty lane's share is folded into miners who scored (payable).
+# One third each per lane. An unpublished, rejected, or diverged lane burns its third (F17).
 LANE_SHARES: Final[dict[str, float]] = {"scan": 1 / 3, "photo": 1 / 3, "digital": 1 / 3}
 WEIGHT_DIGITS: Final[int] = 9
 
@@ -138,6 +138,5 @@ SANDBOX_IMAGE: Final[str] = _env_str("HONMONO_SANDBOX_IMAGE", "ghcr.io/honmono-a
 # Optional digest pin (sha256:...). When set, DockerLauncher requires the image ref
 # to include this digest so validators cannot drift on a mutable tag (H3).
 SANDBOX_IMAGE_DIGEST: Final[str] = _env_str("HONMONO_SANDBOX_IMAGE_DIGEST", "")
-# Fallback UID when a round pays nobody and the owner is not registered (M2).
-# Prefer the owner's uid from the metagraph when it is present.
+# Burn UID for any unpublished, rejected, or diverged lane share (F17).
 BURN_UID: Final[int] = 0

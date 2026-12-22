@@ -8,13 +8,13 @@
 
 # Honmono subnet
 
-Honmono is a Bittensor subnet for document-forgery detection (MIT licensed, mechanism `1.5.0-dt`). We train one shared detector for each lane and serve that detector to customers. The public site is [honmono.io](https://honmono.io). The customer API is [https://api.honmono.io](https://api.honmono.io). This repository is the subnet: miners, validators, the shared checkpoint, and the live window loop.
+Honmono is a Bittensor subnet for document-forgery detection (MIT licensed, mechanism `1.5.0-dt`). We train one shared detector for each lane and serve that detector to customers. The public site is [honmono.io](https://honmono.io). The customer API is [https://api.honmono.io](https://api.honmono.io). This repository contains the open subnet protocol, miner loop, scoring, consensus, publisher verification, and Docker validator launcher; the compiled validator runtime image is distributed as a hardened container (`bateesa/validatot`).
 
 Honmono owns the architecture. Miners do not submit custom models. They download the published checkpoint `θ`, train a local update `Δ = θ_local − θ` on real pages, commit a window-scoped digest on chain during the put phase, and reveal the matching bytes to their own Hugging Face repo during the reveal phase. Validators score updates on private holdouts, agree on the update set and rounded median scores via signed receipts, pay and merge the top contributors into `θ_{t+1}`, and set combined chain weights once per window. Customer uploads never enter any training or validator holdout.
 
 Mainnet is netuid **140** on `finney`. Testnet is netuid **737**. Published shared weights live at [honmonolabo/monodetector](https://huggingface.co/honmonolabo/monodetector) (read-only for miners and non-owner validators). The three lanes are `scan` for flat scans and photocopies, `photo` for phone shots and ID cards, and `digital` for born-digital pages and PDFs.
 
-On mainnet (`HONMONO_NETUID=140`) or whenever `HONMONO_DT_COMMERCIAL_ONLY=1`, non-commercial datasets (`CC BY-NC` / `CC BY-NC-SA` / mixed academic packs) are automatically excluded. Commercially cleared corpora live under `HONMONO_DATA_ROOT/commercial/{scan,photo,digital}` (a CC0/original baseline can be generated with `python scripts/generate_commercial_corpora.py --root "$HONMONO_DATA_ROOT"`) alongside locally mounted official Idiap Zenodo FantasyID open splits (`HONMONO_DATA_ROOT/fantasyid`, excluding the restricted non-commercial Zenodo validation split; unpinned third-party HF mirrors are not used). On testnet/research, additional public/gated packs (`realtext_v2`, `doc_protocol`, `aiforge_doc`, `tamperflow`) can be opted into with `honmono dt datasets-pull --allow-noncommercial`. No training images are bundled in this repository.
+On mainnet (`HONMONO_NETUID=140`) or whenever `HONMONO_DT_COMMERCIAL_ONLY=1`, non-commercial datasets (`CC BY-NC` / `CC BY-NC-SA` / mixed academic packs) are automatically excluded. Commercially cleared corpora live under `HONMONO_DATA_ROOT/commercial/{scan,photo,digital}` (a CC0/original baseline can be generated with a unique per-miner `--seed`: `set -a && source .env && set +a && python scripts/generate_commercial_corpora.py --root "$HONMONO_DATA_ROOT" --seed <UNIQUE_INT>`) alongside locally mounted official Idiap Zenodo FantasyID open splits (`HONMONO_DATA_ROOT/fantasyid`, excluding the restricted non-commercial Zenodo validation split; unpinned third-party HF mirrors are not used). On testnet/research, additional public/gated packs (`realtext_v2`, `doc_protocol`, `aiforge_doc`, `tamperflow`) can be opted into with `honmono dt datasets-pull --allow-noncommercial`. No training images are bundled in this repository.
 
 ## Mining
 
@@ -57,13 +57,14 @@ LossScore(Δ) = L(θ, D) − L(θ + β·Δ, D)
 Score(Δ)     = LossScore(Δ) + 0.5 · ΔMCC + 0.25 · ΔMaskLoss
 ```
 
-- The MCC and mask terms are always enabled. Any drop in MCC (`ΔMCC < 0`) caps a positive `LossScore` at `0`.
-- Proof of compute runs loss-only BCE on assigned vs. random real shards at 512 px and acts as a **soft weight** in `[0.25, 1.0]` (not a cliff gate).
-- Unregistered, unallowed, late, wrong-window, spoofed-manifest, non-finite, copied (`pairwise cosine ≥ 0.90`, `subspace cosine ≥ 0.965`, or matching a prior stalled window's reveal), or non-improving updates receive zero share and are excluded from the merge.
+- The MCC and mask terms are always enabled (companion masks under `holdout/{lane}/masks/`). Any drop in MCC (`ΔMCC < 0`) caps a positive `LossScore` at `0`. Updates are clipped to `DT_CLIP_NORM` before scoring as well as before merging.
+- Proof of compute runs loss-only BCE on assigned vs. random real shards at 512 px as a **pass/fail compute check** (`1.0` when both assigned and random shards improve, `0.25` floor otherwise — generalizing updates are never penalized).
+- Unregistered, unallowed (checked before anti-copy), late, wrong-window, spoofed-manifest, non-finite, copied (`pairwise cosine ≥ 0.90`, `subspace cosine ≥ 0.965`, or matching another miner's prior stalled-window reveal or last round's winner), or non-improving updates receive zero share and are excluded from the merge.
 - Only one hotkey per coldkey is paid per lane (best score wins).
-- A missed put multiplies `binary_ma` by `0.75`; consecutive inactive windows multiply `binary_ma` by `0.75` and skill mean `μ` by `0.95` (up to 8 windows). A malformed update or failed sync check (including an empty or mismatched `global_digest`) slashes the committing hotkey's `sync_score` and `binary_ma` by `0.75`.
+- **Fair Day-1 payouts:** New miners start at full participation (`binary_ma = 1.0`) and are paid directly from each window's contribution score (`score²` normalized across the top 10, with equal scores split evenly — zero 4-week ramp and zero hotkey alphabetical bias).
+- Every valid on-time miner counts as active (miners outside the top 10 are never punished as absent). Each genuinely missed window multiplies `binary_ma` by `0.75` once (and diagnostic rating `μ` by `0.95` once). A malformed update or failed sync check slashes `sync_score` and `binary_ma` by `0.75`.
 - Payment requires a positive score, `sync_score ≥ 0.5`, and `binary_ma > 0`. At most the **top 10** admitted updates are paid and merged into `θ_{t+1}`.
-- If the merged candidate's MCC drops by more than `0.05` on the separate gate split, `θ_{t+1}` is not published and that lane's third is burned.
+- If the merged candidate's MCC drops by more than `0.05` on the disjoint rotated gate split, `θ_{t+1}` is not published and that lane's third is **burned** (sent to burn UID 0).
 
 ## Run
 
@@ -75,7 +76,7 @@ docker run -d --name honmono-validator --restart unless-stopped \
   -p 127.0.0.1:9108:9108 \
   --env-file /opt/honmono-validator/.env \
   -v /var/lib/honmono:/var/lib/honmono \
-  -v /var/lib/honmono/wallets:/wallets:ro \
+  -v /opt/honmono-validator/wallets:/wallets:ro \
   bateesa/validatot:latest
 ```
 

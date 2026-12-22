@@ -114,11 +114,27 @@ def should_commit_now(
     last_commit_block: int | None,
     min_interval_blocks: int = DT_MIN_COMMIT_INTERVAL_BLOCKS,
     final_window_blocks: int = DT_FINAL_COMMIT_BLOCKS,
+    safety_margin_blocks: int | None = None,
 ) -> bool:
-    """Quota-safe commit cadence (V3: stays well inside Bittensor's 31 commits/epoch limit)."""
+    """Quota-safe and deadline-safe commit cadence (V3/F2).
+
+    Refuses to commit inside the final ``safety_margin_blocks`` (default 4 blocks) before
+    ``deadline_block`` so an in-flight transaction never lands past the deadline and
+    overwrites the miner's single 128-byte commitment slot.
+    """
+    from honmono.dt.constants import DT_COMMIT_SAFETY_MARGIN_BLOCKS
+
+    margin = (
+        int(DT_COMMIT_SAFETY_MARGIN_BLOCKS)
+        if safety_margin_blocks is None
+        else max(0, int(safety_margin_blocks))
+    )
+    remaining = int(deadline_block) - int(now_block)
+    if remaining <= margin:
+        return False
     if last_commit_block is None:
         return True
-    if int(deadline_block) - int(now_block) <= int(final_window_blocks):
+    if remaining <= int(final_window_blocks):
         return True
     return (int(now_block) - int(last_commit_block)) >= int(min_interval_blocks)
 
@@ -132,7 +148,9 @@ def flush_miner_multi_commit(
     cfg: WindowConfig,
     force: bool = False,
 ) -> str | None:
-    """Emit ONE combined multi-lane ``dt2`` commitment covering all lanes for this window (V3)."""
+    """Emit ONE combined multi-lane ``dt2`` commitment and snapshot committed files (V3/F2)."""
+    from honmono.dt.constants import DT_COMMIT_SAFETY_MARGIN_BLOCKS
+
     state = store.miner_commit_state(hotkey, window)
     lanes_raw = state.get("lanes") or {}
     if not lanes_raw:
@@ -141,6 +159,14 @@ def flush_miner_multi_commit(
     if not in_put_phase(now, cfg):
         return None
     deadline = put_deadline(window, cfg)
+    eff_margin = min(int(DT_COMMIT_SAFETY_MARGIN_BLOCKS), max(1, int(cfg.put_blocks) // 4))
+    # F2: NEVER risk overwriting a good commit in the final blocks before put_deadline.
+    if int(deadline) - int(now) <= eff_margin:
+        log.info(
+            "skipping dt2 commit inside safety margin window=%s block=%s deadline=%s margin=%s",
+            window, now, deadline, eff_margin,
+        )
+        return None
     lanes_map: dict[str, tuple[int, str]] = {
         str(ln): (int(info["round"]), str(info["digest"]))
         for ln, info in lanes_raw.items()
@@ -159,12 +185,29 @@ def flush_miner_multi_commit(
         now_block=now,
         deadline_block=deadline,
         last_commit_block=None if last_block is None else int(last_block),
+        safety_margin_blocks=eff_margin,
     ):
         return None
     chain.commit(payload)
+    # F2: Snapshot the exact committed update files per lane so subsequent training ticks
+    # cannot overwrite what will be uploaded during reveal.
+    committed_lanes: dict[str, dict[str, Any]] = {}
+    for ln, (r_idx, dig) in lanes_map.items():
+        src = store._update_dir(ln, int(r_idx), hotkey)  # noqa: SLF001
+        if src.is_dir():
+            store.put_committed_update(ln, int(r_idx), hotkey, src)
+        committed_lanes[ln] = {"round": int(r_idx), "digest": str(dig)}
+        store.mark_miner(
+            "put",
+            ln,
+            hotkey,
+            window,
+            {"round": int(r_idx), "digest": str(dig), "commitment": payload},
+        )
     state["last_payload"] = payload
     state["last_commit_block"] = int(now)
     state["commit_count"] = int(state.get("commit_count") or 0) + 1
+    state["committed_lanes"] = committed_lanes
     store.save_miner_commit_state(hotkey, window, state)
     log.info(
         "committed multi-lane dt2 window=%s lanes=%s block=%s count=%s",
@@ -229,8 +272,11 @@ def miner_tick(
                     "sync_source": synced.source,
                     "refreshed": synced.refreshed,
                 }
+            cstate = store.miner_commit_state(hotkey, widx)
+            committed_info = (cstate.get("committed_lanes") or {}).get(lane.value)
             prior_put = store.miner_mark("put", lane.value, hotkey, widx)
-            if not prior_put:
+            target_info = committed_info if isinstance(committed_info, dict) else prior_put
+            if not target_info:
                 return {
                     "status": "wait",
                     "reason": "nothing_to_reveal",
@@ -244,12 +290,16 @@ def miner_tick(
                     "sync_source": synced.source,
                     "refreshed": synced.refreshed,
                 }
+            target_round = int(target_info.get("round", synced.round_index))
+            target_digest = str(target_info.get("digest") or "")
+            committed_dir = store.get_committed_update(lane.value, target_round, hotkey)
             revealed = reveal_miner_update(
                 store=store,
                 lane=lane,
                 hotkey=hotkey,
-                round_index=int(prior_put.get("round", synced.round_index)),
-                expected_digest=str(prior_put.get("digest") or ""),
+                round_index=target_round,
+                expected_digest=target_digest,
+                src_dir=committed_dir,
             )
             if revealed.get("status") in {"revealed", "committed"}:
                 store.mark_miner(
@@ -257,7 +307,7 @@ def miner_tick(
                     {
                         "digest": revealed.get("digest", ""),
                         "hf_uri": revealed.get("hf_uri", ""),
-                        "round": int(prior_put.get("round", synced.round_index)),
+                        "round": target_round,
                     },
                 )
             revealed.update(
@@ -328,16 +378,21 @@ def miner_tick(
             if flushed:
                 committed_payload = flushed
                 report["commitment"] = flushed
-
-        store.mark_miner(
-            "put", lane.value, hotkey, widx,
-            {
-                "round": report.get("round"),
-                "digest": report.get("digest", ""),
-                "commitment": committed_payload,
-                "steps": report.get("steps", steps),
-            },
-        )
+        elif not write_chain:
+            # Offline / --no-chain-write mode: snapshot & mark immediately so local reveal works.
+            r_idx = int(report.get("round") or 0)
+            src = store._update_dir(lane.value, r_idx, hotkey)  # noqa: SLF001
+            if src.is_dir():
+                store.put_committed_update(lane.value, r_idx, hotkey, src)
+            store.mark_miner(
+                "put", lane.value, hotkey, widx,
+                {
+                    "round": r_idx,
+                    "digest": report.get("digest", ""),
+                    "commitment": committed_payload,
+                    "steps": report.get("steps", steps),
+                },
+            )
         if prior_put:
             report["status"] = "training"
     report["role"] = "miner"
