@@ -1,0 +1,13 @@
+name: honmono-doc-forensic
+version: "0.1.0"
+lane: scan
+dtype: float32
+preprocessing:
+  size: [512, 512]
+  fit: letterbox
+  interpolation: bilinear
+  layout: nchw
+  scale: uint8
+doc_forensic:
+  variant: convnext_atto
+  architecture: doc_forensic

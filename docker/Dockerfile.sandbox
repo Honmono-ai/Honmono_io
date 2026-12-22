@@ -1,0 +1,37 @@
+# The image every miner model runs in (HONMONO_SANDBOX_IMAGE, default tag :1).
+# Tags move with releases; pin by digest in ops so every validator matches:
+#   docker pull ghcr.io/honmono-ai/sandbox:1
+#   export HONMONO_SANDBOX_IMAGE="$(docker inspect --format='{{index .RepoDigests 0}}' ghcr.io/honmono-ai/sandbox:1)"
+# CPU only: one thread, float32, no CUDA. Pin the Python base by digest before launch.
+#
+#   docker build -f docker/Dockerfile.sandbox -t ghcr.io/honmono-ai/sandbox:1 .
+FROM python:3.12-slim-bookworm
+
+ENV PYTHONDONTWRITEBYTECODE=1 \
+    PYTHONUNBUFFERED=1 \
+    HF_HUB_OFFLINE=1 \
+    TRANSFORMERS_OFFLINE=1 \
+    CUDA_VISIBLE_DEVICES="" \
+    OMP_NUM_THREADS=1 \
+    MKL_NUM_THREADS=1 \
+    HOME=/tmp
+
+# Pin torch so every validator's sandbox floats match (H3).
+RUN pip install --no-cache-dir torch==2.5.1 torchvision==0.20.1 \
+    --index-url https://download.pytorch.org/whl/cpu
+
+COPY docker/sandbox-requirements.txt /tmp/sandbox-requirements.txt
+RUN pip install --no-cache-dir -r /tmp/sandbox-requirements.txt && rm /tmp/sandbox-requirements.txt
+
+# Honmono itself (the worker, the protocol and the policy), without extras.
+COPY pyproject.toml README.md /opt/honmono/
+COPY honmono /opt/honmono/honmono
+RUN pip install --no-cache-dir --no-deps /opt/honmono && rm -rf /opt/honmono
+
+RUN useradd --uid 10001 --no-create-home --shell /usr/sbin/nologin model
+USER 10001:10001
+WORKDIR /tmp
+
+# No ENTRYPOINT: the validator passes the full worker command line
+# (honmono/sandbox/runner.py DockerLauncher), so nothing gets doubled up.
+CMD ["python", "-m", "honmono.sandbox.worker", "--help"]

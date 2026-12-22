@@ -1,0 +1,357 @@
+"""Download forgery corpora from Hugging Face into HONMONO_DATA_ROOT."""
+
+from __future__ import annotations
+
+import logging
+import os
+import shutil
+import zipfile
+from pathlib import Path
+
+from honmono.dt.datasets.base import env_root
+from honmono.dt.datasets.hf_catalog import (
+    DEFAULT_PULL,
+    DOC_PROTOCOL_ALIASES,
+    HF_CORPORA,
+    HfCorpus,
+)
+from honmono.dt.datasets.registry import data_root
+
+log = logging.getLogger("honmono.dt.datasets.hf_pull")
+
+
+def _token() -> str | None:
+    return (
+        os.environ.get("HONMONO_DT_HF_TOKEN")
+        or os.environ.get("HF_TOKEN")
+        or None
+    )
+
+
+def ensure_data_root(explicit: Path | None = None) -> Path:
+    root = explicit or data_root() or env_root("HONMONO_DATA_ROOT")
+    if root is None:
+        root = Path(os.environ.get("HONMONO_DATA_ROOT") or "data/honmono-corpora")
+    root = Path(root).expanduser()
+    root.mkdir(parents=True, exist_ok=True)
+    os.environ["HONMONO_DATA_ROOT"] = str(root)
+    return root
+
+
+def pull_corpus(
+    name: str,
+    *,
+    dest_root: Path | None = None,
+    force: bool = False,
+    smoke: bool = False,
+    allow_noncommercial: bool = False,
+) -> dict[str, object]:
+    """Download one catalog entry. Returns a status dict.
+
+    ``smoke=True`` pulls a smaller slice when the catalog supports it
+    (e.g. AIForge TestingSet only) so miners can train without the full pack.
+    """
+    from honmono.dt.datasets.registry import commercial_only_enabled
+
+    corpus = HF_CORPORA.get(name)
+    if corpus is None:
+        raise KeyError(f"unknown HF corpus {name!r}; known: {sorted(HF_CORPORA)}")
+    if not corpus.commercial_ok and commercial_only_enabled() and not allow_noncommercial:
+        raise PermissionError(
+            f"{name} ({corpus.repo_id}) is licensed {corpus.license!r} (non-commercial). "
+            "Set HONMONO_DT_COMMERCIAL_ONLY=0 or pass allow_noncommercial=True "
+            "for research/testnet only (D13)."
+        )
+    root = ensure_data_root(dest_root)
+    target = root / corpus.local_subdir
+    if target.is_dir() and (target / "data.parquet").is_file() and not force:
+        _postprocess_snapshot(corpus, target)
+        if _snapshot_ready(corpus, target):
+            return {
+                "name": name,
+                "repo_id": corpus.repo_id,
+                "status": "cached",
+                "path": str(target),
+            }
+    elif (
+        target.is_dir()
+        and _snapshot_ready(corpus, target)
+        and not force
+        and not (smoke and not _smoke_ready(corpus, target))
+    ):
+        # Still normalize parquet / aliases if a prior pull left raw HF layout.
+        _postprocess_snapshot(corpus, target)
+        return {
+            "name": name,
+            "repo_id": corpus.repo_id,
+            "status": "cached",
+            "path": str(target),
+        }
+
+    from huggingface_hub import hf_hub_download, snapshot_download
+
+    token = _token()
+    free = shutil.disk_usage(root).free
+    if free < 4 * 1024**3:
+        raise RuntimeError(
+            f"need at least 4 GiB free before pulling {name}; have {free / 1024**3:.1f} GiB"
+        )
+    if corpus.zip_file:
+        dl_kwargs: dict[str, object] = {
+            "repo_id": corpus.repo_id,
+            "filename": corpus.zip_file,
+            "repo_type": "dataset",
+            "token": token,
+        }
+        if corpus.revision:
+            dl_kwargs["revision"] = corpus.revision
+        archive = hf_hub_download(**dl_kwargs)
+        extract_dir = root / f".extract_{corpus.name}"
+        if extract_dir.exists():
+            shutil.rmtree(extract_dir)
+        extract_dir.mkdir(parents=True)
+        with zipfile.ZipFile(archive) as zf:
+            zf.extractall(extract_dir)
+        if target.exists():
+            shutil.rmtree(target)
+        target.mkdir(parents=True)
+        _promote_doc_protocol(extract_dir, root, target)
+        shutil.rmtree(extract_dir, ignore_errors=True)
+    else:
+        if target.exists() and force:
+            shutil.rmtree(target)
+        patterns = _smoke_patterns(corpus) if smoke else None
+        cache_dir = target / ".hf-cache"
+        kwargs: dict[str, object] = {
+            "repo_id": corpus.repo_id,
+            "repo_type": "dataset",
+            "local_dir": str(target),
+            "cache_dir": str(cache_dir),
+            "token": token,
+        }
+        if corpus.revision:
+            kwargs["revision"] = corpus.revision
+        if patterns is not None:
+            kwargs["allow_patterns"] = patterns
+        snapshot_download(**kwargs)
+        shutil.rmtree(cache_dir, ignore_errors=True)
+        _postprocess_snapshot(corpus, target)
+        if not _snapshot_ready(corpus, target):
+            raise RuntimeError(
+                f"{name} downloaded but is not usable yet; "
+                "FantasyID needs parquet materialization into train images"
+            )
+
+    return {
+        "name": name,
+        "repo_id": corpus.repo_id,
+        "status": "downloaded",
+        "path": str(target),
+        "description": corpus.description,
+        "smoke": smoke,
+    }
+
+
+def pull_all(
+    *,
+    names: list[str] | None = None,
+    dest_root: Path | None = None,
+    force: bool = False,
+    skip_large: bool = True,
+    smoke: bool = False,
+    allow_noncommercial: bool = False,
+) -> list[dict[str, object]]:
+    """Pull default HF packs. ``skip_large`` omits RealText-V2 / TamperFlow."""
+    from honmono.dt.datasets.registry import commercial_only_enabled
+
+    strict = commercial_only_enabled() and not allow_noncommercial
+    default = list(DEFAULT_PULL)
+    if not skip_large:
+        default.extend(["realtext_v2", "tamperflow"])
+    selected = names or default
+    reports = []
+    for name in selected:
+        corpus = HF_CORPORA.get(name)
+        if corpus is not None and strict and not corpus.commercial_ok:
+            reports.append(
+                {
+                    "name": name,
+                    "repo_id": corpus.repo_id,
+                    "status": "skipped_noncommercial",
+                    "license": corpus.license,
+                    "error": (
+                        f"non-commercial license ({corpus.license}) blocked under "
+                        "commercial-only mode (D13); "
+                        "pass --allow-noncommercial for research/testnet only"
+                    ),
+                }
+            )
+            continue
+        if corpus is not None and corpus.gated and not _token():
+            reports.append(
+                {
+                    "name": name,
+                    "repo_id": corpus.repo_id,
+                    "status": "skipped_gated",
+                    "error": (
+                        "gated HF dataset — set HF_TOKEN / HONMONO_DT_HF_TOKEN "
+                        "and accept the license on the Hub page"
+                    ),
+                }
+            )
+            continue
+        try:
+            reports.append(
+                pull_corpus(
+                    name,
+                    dest_root=dest_root,
+                    force=force,
+                    smoke=smoke,
+                    allow_noncommercial=allow_noncommercial,
+                )
+            )
+        except Exception as exc:  # noqa: BLE001
+            log.exception("pull failed for %s", name)
+            reports.append({"name": name, "status": "error", "error": str(exc)})
+    return reports
+
+
+def _snapshot_ready(corpus: HfCorpus, target: Path) -> bool:
+    """True only when a prior pull left usable files, not a partial cache."""
+    if corpus.name == "fantasyid":
+        if (target / "data.parquet").is_file():
+            return True
+        train = target / "train"
+        return train.is_dir() and (
+            any(train.rglob("*.jpg")) or any(train.rglob("*.png"))
+        )
+    ignore = {".cache", ".gitattributes", ".gitignore", "README.md"}
+    return any(child.name not in ignore for child in target.iterdir())
+
+
+def _smoke_patterns(corpus: HfCorpus) -> list[str] | None:
+    """Smaller HF slices for CI / first-time miners (still real data)."""
+    if corpus.name.startswith("aiforge"):
+        return [
+            "TestingSet/**",
+            "README.md",
+            "LICENSE",
+            ".gitattributes",
+        ]
+    if corpus.name == "realtext_v2":
+        # part000 is forged pages and masks. part002 holds pristine pages.
+        # Reports and the other shards stay on the Hub.
+        return [
+            "train/image/part000/**",
+            "train/mask/part000/**",
+            "train/image/part002/*.png",
+            "metadata.parquet",
+            "README.md",
+            ".gitattributes",
+        ]
+    return None
+
+
+def _smoke_ready(corpus: HfCorpus, target: Path) -> bool:
+    """True when a smoke pull already has the files that slice needs."""
+    if corpus.name != "realtext_v2":
+        return _snapshot_ready(corpus, target)
+    forged = target / "train" / "image" / "part000"
+    masks = target / "train" / "mask" / "part000"
+    authentic = target / "train" / "image" / "part002"
+    return (
+        forged.is_dir()
+        and masks.is_dir()
+        and authentic.is_dir()
+        and any(forged.glob("*.jpg"))
+        and any(masks.glob("*_mask.png"))
+        and any(authentic.glob("*.png"))
+    )
+
+
+def _promote_doc_protocol(extract_dir: Path, data_root_path: Path, bundle_target: Path) -> None:
+    """Map zip contents into both ``doc_protocol/`` and per-loader aliases."""
+    # Keep a copy of the raw extract tree under doc_protocol/
+    for child in extract_dir.iterdir():
+        dest = bundle_target / child.name
+        if child.is_dir():
+            shutil.copytree(child, dest, dirs_exist_ok=True)
+        else:
+            shutil.copy2(child, dest)
+
+    # Also symlink/copy recognized datasets to top-level loader dirs.
+    candidates = [p for p in bundle_target.rglob("*") if p.is_dir()]
+    for folder in candidates:
+        key = folder.name.lower().replace(" ", "").replace("_test", "").replace("-test", "")
+        key = key.replace("test", "")
+        alias = None
+        for prefix, mapped in DOC_PROTOCOL_ALIASES.items():
+            if key.startswith(prefix) or prefix in key:
+                alias = mapped
+                break
+        if alias is None:
+            continue
+        dest = data_root_path / alias
+        if dest.exists():
+            shutil.rmtree(dest)
+        shutil.copytree(folder, dest)
+
+
+def _postprocess_snapshot(corpus: HfCorpus, target: Path) -> None:
+    """Normalize common HF layouts into our loader expectations."""
+    if corpus.name.startswith("aiforge"):
+        # Smoke pulls may only have TestingSet — mirror it for TRAIN loaders.
+        testing = target / "TestingSet"
+        training = target / "TrainingSet"
+        if testing.is_dir() and not training.is_dir():
+            training.symlink_to(testing, target_is_directory=True)
+    if corpus.name == "fantasyid":
+        _materialize_fantasyid(target)
+
+
+def _materialize_fantasyid(target: Path) -> None:
+    """FantasyID-real ships as ``data.parquet`` (image bytes + filename)."""
+    train = target / "train"
+    if train.is_dir() and any(train.rglob("*.jpg")):
+        return
+    images = list(target.rglob("*.jpg")) + list(target.rglob("*.png"))
+    if images:
+        bonafide = target / "train" / "bonafide"
+        bonafide.mkdir(parents=True, exist_ok=True)
+        for img in images:
+            dest = bonafide / img.name
+            if not dest.exists():
+                shutil.copy2(img, dest)
+        return
+
+    parquet = target / "data.parquet"
+    if not parquet.is_file():
+        return
+    try:
+        import pyarrow.parquet as pq
+    except Exception as exc:  # noqa: BLE001
+        log.warning("cannot materialize FantasyID parquet → images: %s", exc)
+        return
+
+    bonafide = target / "train" / "bonafide"
+    bonafide.mkdir(parents=True, exist_ok=True)
+    parquet_file = pq.ParquetFile(parquet)
+    written = 0
+    for group in range(parquet_file.num_row_groups):
+        table = parquet_file.read_row_group(group)
+        names = table.column("filename").to_pylist() if "filename" in table.column_names else []
+        blobs = table.column("image").to_pylist()
+        for idx, blob in enumerate(blobs):
+            name = str(names[idx] if idx < len(names) and names[idx] else f"{written:04d}.jpg")
+            dest = bonafide / Path(name).name
+            if dest.exists():
+                written += 1
+                continue
+            payload = blob
+            if isinstance(payload, dict):
+                payload = payload.get("bytes")
+            if not isinstance(payload, (bytes, bytearray)):
+                continue
+            dest.write_bytes(payload)
+            written += 1
+    log.info("materialized %s FantasyID images under %s", written, bonafide)

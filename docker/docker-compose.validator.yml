@@ -1,0 +1,50 @@
+# Hardened compiled Honmono DT Validator (CPU or NVIDIA GPU).
+#
+# Mainnet defaults (netuid 140, finney, api.honmono.io, monodetector, quorum=2,
+# paths) are baked into the image. You only supply per-validator secrets/wallet:
+#   HONMONO_VALIDATOR_TOKEN, HONMONO_DT_HOLDOUT_SECRET, and your host mounts.
+#
+# Quick start:
+#   docker compose -f docker/docker-compose.validator.yml up -d
+#   docker compose -f docker/docker-compose.validator.yml logs -f
+
+x-validator-common: &validator-common
+  restart: unless-stopped
+  env_file: ../.env
+  read_only: true
+  security_opt:
+    - no-new-privileges:true
+  cap_drop:
+    - ALL
+  shm_size: "2g"
+  tmpfs:
+    - /tmp:rw,noexec,nosuid,size=2g
+  volumes:
+    - ${HONMONO_STATE_DIR:-/var/lib/honmono}:/var/lib/honmono
+    - ${HONMONO_WALLET_PATH:-~/.bittensor/wallets}:/wallets:ro
+  logging:
+    driver: json-file
+    options:
+      max-size: "50m"
+      max-file: "5"
+
+services:
+  validator:
+    <<: *validator-common
+    image: ${HONMONO_VALIDATOR_IMAGE:-bateesa/validatot:latest}
+    container_name: honmono-validator
+
+  validator-gpu:
+    <<: *validator-common
+    profiles: ["gpu"]
+    image: ${HONMONO_VALIDATOR_IMAGE:-bateesa/validatot:gpu}
+    container_name: honmono-validator-gpu
+    environment:
+      HONMONO_DT_DEVICE: cuda
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: 1
+              capabilities: [gpu]

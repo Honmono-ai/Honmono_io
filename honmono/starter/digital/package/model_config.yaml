@@ -1,0 +1,12 @@
+name: honmono-starter-digital
+version: "0.1.0"
+lane: digital
+dtype: float32
+preprocessing:
+  size: [512, 512]
+  fit: letterbox          # keep the whole page; stamps and MRZ sit at the edges
+  interpolation: bilinear
+  layout: nchw
+  scale: uint8            # raw 0..255 pixels; the model normalises on the CPU
+starter:
+  width: 32

@@ -1,0 +1,10 @@
+apiVersion: 1
+providers:
+  - name: Honmono
+    orgId: 1
+    folder: Honmono
+    type: file
+    disableDeletion: false
+    updateIntervalSeconds: 30
+    options:
+      path: /Users/user/Documents/docmodo/honmono-subnet/telemetry/grafana/dashboards

@@ -1,0 +1,33 @@
+# Scrape Honmono DT nodes (Templar-style Prometheus).
+global:
+  scrape_interval: 15s
+  evaluation_interval: 15s
+
+scrape_configs:
+  - job_name: honmono-dt-validator
+    static_configs:
+      - targets:
+          - host.docker.internal:9108
+        labels:
+          service: validator
+          role: dt
+          netuid: "737"
+
+  - job_name: honmono-dt-miner
+    static_configs:
+      - targets:
+          - host.docker.internal:9109
+        labels:
+          service: miner
+          role: dt
+          netuid: "737"
+
+  # Mainnet scrapes — enable when validating netuid 140
+  - job_name: honmono-dt-mainnet
+    static_configs:
+      - targets:
+          - host.docker.internal:9110
+        labels:
+          service: validator
+          role: dt
+          netuid: "140"
