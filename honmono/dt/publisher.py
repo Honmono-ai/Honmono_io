@@ -244,14 +244,15 @@ def verify_api_global_entry(
     validator_permits: set[str] | None = None,
     allow_dev: bool = False,
 ) -> tuple[int, str] | None:
-    """Verify an API ``/v1/dt/globals`` entry before trusting it over on-chain ``dg2`` (F2/G2).
+    """Verify an API ``/v1/dt/globals`` entry before trusting it over on-chain ``dg2`` (F2/G2/Issue 3).
 
     Accepts ONLY if:
-    1. Valid ``owner_signature`` by ``owner_hotkey`` over ``dg:{lane}:{round}:{digest}``, OR
+    1. Genesis bootstrap (``round == 0``) with valid ``owner_signature`` by ``owner_hotkey``
+       over ``dg:{lane}:0:{digest}`` — owner alone can NEVER replace an active model (round >= 1), OR
     2. Valid quorum of signed validator ``pin_attestations`` over ``dg-pin:{lane}:{round}:{digest}``, OR
     3. Valid quorum of whole-receipt-signed validator ``receipts`` for ``(lane, round - 1)``
        where the agreeing receipts whose signed ``next_digest`` matches ``digest`` themselves
-       meet count quorum, stake majority, and the 20% permit-stake floor.
+       meet count quorum, stake majority, and the permit-stake floor.
     """
     if not isinstance(entry, Mapping):
         return None
@@ -264,9 +265,10 @@ def verify_api_global_entry(
     if api_round < 0 or len(api_digest) < 16:
         return None
 
-    # Path A: owner hotkey cryptographic signature over (lane, round, digest).
+    # Path A (Issue 3): Owner signature is accepted ONLY for genesis bootstrap (round == 0).
+    # For every active round >= 1, validator quorum (Path B or Path C) is strictly required.
     owner_sig = str(entry.get("owner_signature") or "").strip()
-    if owner_sig and owner_hotkey:
+    if owner_sig and owner_hotkey and api_round == 0:
         try:
             from honmono.chain.wallet import verify
 
@@ -276,27 +278,15 @@ def verify_api_global_entry(
                 owner_sig,
                 allow_dev=allow_dev,
             ):
-                # F10: Make any owner-only override loudly visible when not backed by validator quorum.
-                if not pin_backed_by_peers(
-                    entry,
-                    lane=lane_s,
-                    round_index=api_round,
-                    digest=api_digest,
-                    quorum=quorum,
-                    stake_by_hotkey=stake_by_hotkey,
-                    validator_permits=validator_permits,
-                    allow_dev=allow_dev,
-                ):
-                    log.warning(
-                        "OWNER OVERRIDE: accepted owner-signed global lane=%s round=%s digest=%s… "
-                        "without validator quorum backing (F10)",
-                        lane_s,
-                        api_round,
-                        api_digest[:16],
-                    )
                 return api_round, api_digest
         except Exception:  # noqa: BLE001
             pass
+    elif owner_sig and api_round >= 1:
+        log.debug(
+            "ignoring owner_signature for non-genesis round=%s lane=%s; validator quorum required (Issue 3)",
+            api_round,
+            lane_s,
+        )
 
     # Path B: quorum of explicit validator pin attestations over (lane, round, digest).
     raw_attestations = entry.get("pin_attestations")

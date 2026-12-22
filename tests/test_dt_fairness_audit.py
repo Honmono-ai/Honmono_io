@@ -506,3 +506,198 @@ def test_run_validator_script_rejects_unknown_and_overlap() -> None:
     )
     assert overlap.returncode == 1
     assert "must be outside read-write HONMONO_DATA_DIR" in overlap.stderr
+
+
+def test_issue3_owner_cannot_replace_active_model_alone_or_mid_window(tmp_path: Path, monkeypatch) -> None:
+    """Owner signature alone cannot replace round >= 1, and locked window global ignores mid-window swaps."""
+    from honmono.chain.commitments import DtGlobalCommitment, OnChainCommitment
+    from honmono.chain.metagraph import MetagraphSnapshot, Neuron
+    from honmono.chain.wallet import DevSigner
+    from honmono.dt.live import _sync_miner_global
+    from honmono.dt.publisher import owner_global_pin_message, verify_api_global_entry
+
+    owner = DevSigner("owner-hk")
+    dig0 = "aa" * 32
+    dig1 = "bb" * 32
+
+    sig0 = owner.sign(owner_global_pin_message("scan", 0, dig0))
+    sig1 = owner.sign(owner_global_pin_message("scan", 1, dig1))
+    # Genesis round 0 accepted with owner signature:
+    assert verify_api_global_entry(
+        {"round": 0, "digest": dig0, "owner_signature": sig0},
+        lane="scan",
+        owner_hotkey=owner.address,
+        allow_dev=True,
+    ) == (0, dig0)
+    # Active round >= 1 REFUSED with owner signature alone (no validator quorum):
+    assert verify_api_global_entry(
+        {"round": 1, "digest": dig1, "owner_signature": sig1},
+        lane="scan",
+        owner_hotkey=owner.address,
+        allow_dev=True,
+    ) is None
+
+    # On live chain with quorum >= 2, owner-only on-chain dg2 for round 1 is refused:
+    dg_r1 = DtGlobalCommitment.for_global("scan", 1, dig1).encode()
+
+    class _LiveOwnerOnlyChain:
+        offline = False
+
+        def owner_hotkey(self):
+            return owner.address
+
+        def commitments(self):
+            return [OnChainCommitment(owner.address, 100, dg_r1)]
+
+        def snapshot(self, refresh: bool = False):
+            del refresh
+            return MetagraphSnapshot(
+                netuid=140,
+                block=100,
+                neurons=(
+                    Neuron(uid=0, hotkey="v1", stake=100.0, validator_permit=True),
+                    Neuron(uid=1, hotkey="v2", stake=100.0, validator_permit=True),
+                ),
+            )
+
+    monkeypatch.setattr("honmono.dt.report_api.pull_dt_globals", lambda: {})
+    assert preferred_global_from_chain(_LiveOwnerOnlyChain(), Lane.SCAN) is None
+
+    # Window-boundary locking: once window 5 starts on r0, mid-window jump to r1 stays on r0
+    # until window 6!
+    store = FileStore(tmp_path / "store")
+    g0_dir = tmp_path / "g0"
+    g1_dir = tmp_path / "g1"
+    g0 = init_global(Lane.SCAN, g0_dir, seed=1, round_index=0)
+    g1 = init_global(Lane.SCAN, g1_dir, seed=2, round_index=1)
+    store.put_global("scan", 0, g0_dir)
+    store.put_global("scan", 1, g1_dir)
+
+    current_ann = [DtGlobalCommitment.for_global("scan", 0, g0.digest)]
+    monkeypatch.setattr(
+        "honmono.dt.live.preferred_global_from_chain", lambda _c, _l: current_ann[0],
+    )
+    synced_w5_a, _ = _sync_miner_global(store, Lane.SCAN, object(), window=5)
+    assert synced_w5_a.round_index == 0
+    # Mid-window global changes to r1:
+    current_ann[0] = DtGlobalCommitment.for_global("scan", 1, g1.digest)
+    synced_w5_b, _ = _sync_miner_global(store, Lane.SCAN, object(), window=5)
+    assert synced_w5_b.round_index == 0  # Still locked to r0 for window 5!
+    # Next window (window 6) picks up r1:
+    synced_w6, _ = _sync_miner_global(store, Lane.SCAN, object(), window=6)
+    assert synced_w6.round_index == 1
+
+
+def test_issue4_majority_validator_cannot_dictate_scores() -> None:
+    """60% stake validator cannot force 5.0 or 1.5 against 25% and 15% validators."""
+    stakes3 = {"v1": 60.0, "v2": 25.0, "v3": 15.0}
+    dig = "11" * 32
+
+    def _mk(prop: str, sc: float):
+        r = build_receipt(
+            lane="scan",
+            round_index=1,
+            parent_digest="aa" * 32,
+            next_digest="bb" * 32,
+            used=["m1"],
+            update_digests={"m1": dig},
+            scores={"m1": sc},
+            window=1,
+            available_updates={"m1": dig},
+            raw_scores={"m1": sc},
+        )
+        return replace(r, proposer=prop)
+
+    # Exact review attack: 60% scores 5.0 (or 1.5), 25% scores -0.01, 15% scores -0.02
+    for rogue in (5.0, 1.5):
+        res = reconcile_inputs(
+            _mk("v1", rogue), [_mk("v2", -0.01), _mk("v3", -0.02)],
+            quorum=2, stake_by_hotkey=stakes3,
+        )
+        assert res is not None
+        _digs, agreed = res
+        assert agreed.get("m1", -1.0) <= 0.0
+
+    # 2 validators with 60%/40% and extreme disagreement (1.4 vs 0.01) -> rejected
+    res2 = reconcile_inputs(
+        _mk("v1", 1.4), [_mk("v2", 0.01)],
+        quorum=2, stake_by_hotkey={"v1": 60.0, "v2": 40.0},
+    )
+    assert res2 is not None
+    assert "m1" not in res2[1]
+
+    # Honest agreement across 60%/25%/15%: 0.06, 0.05, 0.04 -> accepted at ~0.05
+    res_ok = reconcile_inputs(
+        _mk("v1", 0.06), [_mk("v2", 0.05), _mk("v3", 0.04)],
+        quorum=2, stake_by_hotkey=stakes3,
+    )
+    assert res_ok is not None
+    assert abs(res_ok[1]["m1"] - 0.05) < 1e-4
+
+
+def test_issue7_tokenless_permit_voting_uses_public_endpoints(monkeypatch) -> None:
+    """Validators without HONMONO_VALIDATOR_TOKEN use public /v1/dt/receipt[s] endpoints."""
+    from honmono.dt.report_api import pull_dt_receipts, push_dt_receipt
+
+    monkeypatch.setenv("HONMONO_API_URL", "https://api.example.test")
+    monkeypatch.delenv("HONMONO_VALIDATOR_TOKEN", raising=False)
+    monkeypatch.delenv("HONMONO_BOOTSTRAP_TOKEN", raising=False)
+    monkeypatch.delenv("HONMONO_ADMIN_TOKEN", raising=False)
+
+    calls: list[tuple[str, str, dict | None]] = []
+
+    def _fake_req(method: str, url: str, **kw):
+        calls.append((method, url, kw.get("headers")))
+        resp = MagicMock()
+        resp.status_code = 200
+        resp.json.return_value = {"receipts": [{"proposer": "v2"}]}
+        return resp
+
+    monkeypatch.setattr("honmono.dt.report_api._request_with_retry", _fake_req)
+    assert push_dt_receipt("scan", 1, 1, "v1", {"receipt": {"proposer": "v1"}}) is True
+    got = pull_dt_receipts("scan", 1, window=1)
+    assert len(got) == 1
+    assert calls[0][0] == "POST" and calls[0][1] == "https://api.example.test/v1/dt/receipt"
+    assert calls[0][2] is None
+    assert calls[1][0] == "GET" and calls[1][1] == "https://api.example.test/v1/dt/receipts"
+    assert calls[1][2] is None
+
+
+def test_issue9_signed_shares_and_empty_params_rejected(monkeypatch) -> None:
+    """Receipts sign final shares and full settings; empty params_digest is rejected."""
+    import honmono.dt.constants as const_mod
+    from honmono.dt.consensus import receipt_signature_ok
+
+    # Different shares change merge_digest even when scores match:
+    r_a = build_receipt(
+        lane="scan", round_index=1, parent_digest="aa" * 32, next_digest="bb" * 32,
+        used=["m1", "m2"], update_digests={"m1": "11" * 32, "m2": "22" * 32},
+        scores={"m1": 0.2, "m2": 0.1}, shares={"m1": 0.8, "m2": 0.2},
+    )
+    r_b = build_receipt(
+        lane="scan", round_index=1, parent_digest="aa" * 32, next_digest="bb" * 32,
+        used=["m1", "m2"], update_digests={"m1": "11" * 32, "m2": "22" * 32},
+        scores={"m1": 0.2, "m2": 0.1}, shares={"m1": 0.5, "m2": 0.5},
+    )
+    assert r_a.merge_digest != r_b.merge_digest
+
+    # Empty params_digest rejected by reconcile_inputs & receipt_signature_ok(require=True):
+    r_valid = replace(r_a, proposer="v1")
+    r_empty = replace(
+        build_receipt(
+            lane="scan", round_index=1, parent_digest="aa" * 32, next_digest="bb" * 32,
+            used=["m1", "m2"], update_digests={"m1": "11" * 32, "m2": "22" * 32},
+            scores={"m1": 0.2, "m2": 0.1}, params_digest="",
+        ),
+        proposer="v2",
+    )
+    assert receipt_signature_ok(r_empty, allow_dev=True, require=True) is False
+    assert reconcile_inputs(r_valid, [r_empty], quorum=2) is None
+
+    # scoring_params_digest covers penalties, quorum, and holdout size:
+    base_d = const_mod.scoring_params_digest()
+    monkeypatch.setattr(const_mod, "DT_SLASH_MISS", 0.5)
+    assert const_mod.scoring_params_digest() != base_d
+    monkeypatch.setattr(const_mod, "DT_SLASH_MISS", 0.75)
+    monkeypatch.setattr(const_mod, "DT_HOLDOUT_N", 512)
+    assert const_mod.scoring_params_digest() != base_d

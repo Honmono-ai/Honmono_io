@@ -66,9 +66,7 @@ def run_dt_doctor(*, live: bool = False, miner: bool = False) -> dict[str, Any]:
         hard=True,
     )
     api_url = (os.environ.get("HONMONO_API_URL") or os.environ.get("HONMONO_REPORT_URL") or "").strip()
-    from honmono.dt.allowlist import api_auth_token as _api_tok
-
-    has_api_relay = bool(api_url and _api_tok())
+    has_api_relay = bool(api_url)
     has_hf_token = bool((DT_HF_TOKEN or "").strip())
     if miner:
         add(
@@ -85,11 +83,11 @@ def run_dt_doctor(*, live: bool = False, miner: bool = False) -> dict[str, Any]:
                 "set (publisher write mode)"
                 if has_hf_token
                 else (
-                    "read-only HF mode (receipts relayed via honmono-api; D12)"
+                    "read-only HF mode (signed receipts relayed via honmono-api; Issue 7)"
                     if has_api_relay
                     else (
                         "HONMONO_DT_HF_TOKEN / HF_TOKEN unset "
-                        "(set token or configure HONMONO_API_URL + HONMONO_VALIDATOR_TOKEN)"
+                        "(set token or configure HONMONO_API_URL)"
                     )
                 )
             ),
@@ -192,9 +190,13 @@ def run_dt_doctor(*, live: bool = False, miner: bool = False) -> dict[str, Any]:
     if not miner:
         add(
             "api_token",
-            bool(token) or not api,
-            "set" if token else "validator/bootstrap token unset",
-            hard=bool(api),
+            True,
+            (
+                "set (authenticated validator token)"
+                if token
+                else "unset — permissionless sr25519 permit voting enabled via /v1/dt/receipt (Issue 7)"
+            ),
+            hard=False,
         )
     else:
         # F15: Miners do not hold a validator API token; HONMONO_API_URL is read-only for them.

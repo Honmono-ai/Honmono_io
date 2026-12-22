@@ -108,15 +108,16 @@ def pull_latest_global(
 
 
 def preferred_global_from_chain(chain: Any, lane: Lane | str):
-    """Latest verified global pin: owner ``dg2``/``dg1`` OR cryptographically verified API pin (F2).
+    """Latest quorum-verified global pin (Issue 3 / F2).
 
-    Never trusts an unsigned API response. Before preferring ``GET /v1/dt/globals`` over
-    on-chain ``dg2``, verifies EITHER an owner hotkey signature OR a valid quorum of
-    sr25519-signed validator MergeReceipts bound to the announced digest.
+    - Genesis ``round == 0`` may be pinned by the owner's on-chain ``dg2``/``dg1``.
+    - Every non-genesis model (``round >= 1``) on live chains with ``DT_MERGE_QUORUM >= 2``
+      MUST be backed by cryptographic validator quorum (signed ``pin_attestations`` or
+      signed ``MergeReceipt`` quorum) — the owner alone cannot unilaterally replace θ.
     """
     from honmono.chain.commitments import DtGlobalCommitment, dt_global
     from honmono.dt.constants import DT_MERGE_QUORUM
-    from honmono.dt.publisher import verify_api_global_entry
+    from honmono.dt.publisher import pin_backed_by_peers, verify_api_global_entry
 
     lane_s = Lane.parse(lane).value
     chain_ann = None
@@ -129,35 +130,37 @@ def preferred_global_from_chain(chain: Any, lane: Lane | str):
     except Exception:  # noqa: BLE001 - offline / missing owner
         chain_ann = None
 
-    # Option 1 fallback: check public cached GET /v1/dt/globals ONLY when cryptographically verified.
+    stake_map: dict[str, float] | None = None
+    permits: set[str] | None = None
+    try:
+        snap = chain.snapshot(refresh=False)
+        neurons = getattr(snap, "neurons", None) or []
+        if neurons:
+            stake_map = {}
+            permits = set()
+            for n in neurons:
+                hk = str(getattr(n, "hotkey", "") or "").strip()
+                if not hk:
+                    continue
+                if getattr(n, "stake", None) is not None:
+                    stake_map[hk] = float(n.stake)
+                if bool(getattr(n, "validator_permit", False)):
+                    permits.add(hk)
+            if not permits:
+                permits = None
+    except Exception:  # noqa: BLE001
+        stake_map = None
+        permits = None
+
+    api_entry: dict[str, Any] | None = None
+    api_verified: tuple[int, str] | None = None
     try:
         from honmono.dt.report_api import pull_dt_globals
 
         api_globals = pull_dt_globals()
-        entry = api_globals.get(lane_s)
-        if isinstance(entry, dict):
-            stake_map: dict[str, float] | None = None
-            permits: set[str] | None = None
-            try:
-                snap = chain.snapshot(refresh=False)
-                neurons = getattr(snap, "neurons", None) or []
-                if neurons:
-                    stake_map = {}
-                    permits = set()
-                    for n in neurons:
-                        hk = str(getattr(n, "hotkey", "") or "").strip()
-                        if not hk:
-                            continue
-                        if getattr(n, "stake", None) is not None:
-                            stake_map[hk] = float(n.stake)
-                        if bool(getattr(n, "validator_permit", False)):
-                            permits.add(hk)
-                    if not permits:
-                        permits = None
-            except Exception:  # noqa: BLE001
-                stake_map = None
-                permits = None
-
+        raw_entry = api_globals.get(lane_s)
+        if isinstance(raw_entry, dict):
+            api_entry = raw_entry
             # F10: On live chains, NEVER accept validator-signed API globals when the
             # validator permit list could not be read from the metagraph.
             if not is_offline and permits is None:
@@ -166,8 +169,8 @@ def preferred_global_from_chain(chain: Any, lane: Lane | str):
                     lane_s,
                 )
             else:
-                verified = verify_api_global_entry(
-                    entry,
+                api_verified = verify_api_global_entry(
+                    api_entry,
                     lane=lane_s,
                     owner_hotkey=owner,
                     quorum=DT_MERGE_QUORUM,
@@ -175,12 +178,39 @@ def preferred_global_from_chain(chain: Any, lane: Lane | str):
                     validator_permits=permits,
                     allow_dev=is_offline,
                 )
-                if verified is not None:
-                    api_round, api_digest = verified
-                    if chain_ann is None or api_round > int(chain_ann.round_index):
-                        return DtGlobalCommitment.for_global(lane_s, api_round, api_digest)
     except Exception:  # noqa: BLE001
-        pass
+        api_entry = None
+        api_verified = None
+
+    # Issue 3: On live chains, refuse an owner-only on-chain dg2 for round >= 1 unless
+    # validator quorum independently backs that exact (round, digest).
+    if chain_ann is not None and int(chain_ann.round_index) >= 1 and not is_offline:
+        quorum_backed = False
+        if api_entry is not None and permits is not None:
+            quorum_backed = pin_backed_by_peers(
+                api_entry,
+                lane=lane_s,
+                round_index=int(chain_ann.round_index),
+                digest=str(chain_ann.digest),
+                quorum=DT_MERGE_QUORUM,
+                stake_by_hotkey=stake_map,
+                validator_permits=permits,
+                allow_dev=False,
+            )
+        if not quorum_backed:
+            log.warning(
+                "refusing owner-only on-chain dg2 for lane=%s round=%s digest=%s… "
+                "(no validator quorum backing; Issue 3)",
+                lane_s,
+                chain_ann.round_index,
+                str(chain_ann.digest)[:16],
+            )
+            chain_ann = None
+
+    if api_verified is not None:
+        api_round, api_digest = api_verified
+        if chain_ann is None or api_round > int(chain_ann.round_index):
+            return DtGlobalCommitment.for_global(lane_s, api_round, api_digest)
 
     return chain_ann
 

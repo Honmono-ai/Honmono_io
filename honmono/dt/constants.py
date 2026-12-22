@@ -145,8 +145,17 @@ DT_FINAL_COMMIT_BLOCKS: Final[int] = max(1, _env_int("HONMONO_DT_FINAL_COMMIT_BL
 DT_COMMIT_SAFETY_MARGIN_BLOCKS: Final[int] = max(
     1, _env_int("HONMONO_DT_COMMIT_SAFETY_MARGIN_BLOCKS", 4),
 )
-# Hard bound on plausible per-window contribution scores to reject rogue outliers (F1).
-DT_MAX_PLAUSIBLE_SCORE: Final[float] = _env_float("HONMONO_DT_MAX_PLAUSIBLE_SCORE", 5.0)
+# Hard bound on plausible per-window contribution scores to reject rogue outliers (F1/Issue 4).
+# Coin-flip → perfect detector is ~1.2 before mask credit; 1.5 leaves headroom without 5.0 abuse.
+DT_MAX_PLAUSIBLE_SCORE: Final[float] = _env_float("HONMONO_DT_MAX_PLAUSIBLE_SCORE", 1.5)
+# Cap any single validator's effective stake share in the median when >=3 validators report (Issue 4).
+DT_MAX_VALIDATOR_STAKE_SHARE: Final[float] = max(
+    0.1, min(0.49, _env_float("HONMONO_DT_MAX_VALIDATOR_STAKE_SHARE", 0.45)),
+)
+# Max score spread from the capped median required for rough validator agreement (Issue 4).
+DT_SCORE_DISAGREEMENT_CAP: Final[float] = max(
+    0.05, _env_float("HONMONO_DT_SCORE_DISAGREEMENT_CAP", 0.35),
+)
 # Synthetic holdout only when explicitly enabled (CI / offline demos).
 DT_ALLOW_SYNTHETIC_HOLDOUT: Final[str] = _env("HONMONO_DT_ALLOW_SYNTHETIC", "0").lower()
 # ≥1 agreeing validator receipts before HF publish + set_weights.
@@ -165,7 +174,7 @@ MECHANISM_DT: Final[str] = "1.5.0-dt"
 
 
 def scoring_params_digest() -> str:
-    """Canonical SHA-256 fingerprint of all consensus-critical scoring & payout parameters (F16)."""
+    """Canonical SHA-256 fingerprint of all scoring, penalty, quorum, and holdout knobs (Issue 9)."""
     import hashlib
     import json
 
@@ -186,6 +195,16 @@ def scoring_params_digest() -> str:
         "score_decimals": int(DT_SCORE_DECIMALS),
         "poc_floor": round(float(DT_POC_FLOOR), 8),
         "max_plausible_score": round(float(DT_MAX_PLAUSIBLE_SCORE), 8),
+        "max_validator_stake_share": round(float(DT_MAX_VALIDATOR_STAKE_SHARE), 8),
+        "score_disagreement_cap": round(float(DT_SCORE_DISAGREEMENT_CAP), 8),
+        "binary_ma_alpha": round(float(DT_BINARY_MA_ALPHA), 8),
+        "slash_miss": round(float(DT_SLASH_MISS), 8),
+        "slash_inactive": round(float(DT_SLASH_INACTIVE), 8),
+        "merge_quorum": int(DT_MERGE_QUORUM),
+        "quorum_stake_fraction": round(float(DT_QUORUM_STAKE_FRACTION), 8),
+        "min_quorum_stake_fraction": round(float(DT_MIN_QUORUM_STAKE_FRACTION), 8),
+        "holdout_n": int(DT_HOLDOUT_N),
+        "holdout_size": int(DT_HOLDOUT_SIZE),
     }
     raw = json.dumps(params, sort_keys=True, separators=(",", ":")).encode("utf-8")
     return hashlib.sha256(raw).hexdigest()[:32]

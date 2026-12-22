@@ -53,6 +53,7 @@ from honmono.dt.gauntlet import (
     gauntlet_payout,
     load_peers,
     poc_ratio,
+    power_normalize,
     save_peers,
     sync_score,
 )
@@ -195,7 +196,7 @@ def _collect_peer_receipts(
             receipt = MergeReceipt.from_dict(inner)
         except Exception:  # noqa: BLE001
             continue
-        # Strictly bind peer receipt to THIS lane, round, window, parent θ, and scoring params (F16).
+        # Strictly bind peer receipt to THIS lane, round, window, parent θ, and scoring params (F16/Issue 9).
         if receipt.lane.strip().lower() != want_lane:
             continue
         if int(receipt.round_index) != int(round_index):
@@ -204,9 +205,9 @@ def _collect_peer_receipts(
             continue
         if want_parent and receipt.parent_digest.strip().lower() != want_parent:
             continue
-        if receipt.params_digest and receipt.params_digest.strip().lower() != local_params:
+        if not receipt.params_digest.strip() or receipt.params_digest.strip().lower() != local_params:
             log.warning(
-                "ignoring peer receipt from %s with mismatched params_digest=%s (local=%s) (F16)",
+                "ignoring peer receipt from %s with missing/mismatched params_digest=%r (local=%s) (Issue 9)",
                 receipt.proposer[:12],
                 receipt.params_digest[:12],
                 local_params[:12],
@@ -485,10 +486,20 @@ def run_validator_window(
     try:
         from honmono.dt.sync_global import pull_latest_global
 
+        # Issue 3: Respect window-locked (round, digest) so mid-window pins apply only next window.
+        eff_pref_round = preferred_round
+        eff_pref_digest = preferred_digest
+        locked_win = store.get_window_global(lane.value, widx)
+        if locked_win is not None and eff_pref_round is None:
+            eff_pref_round, eff_pref_digest = locked_win
         synced = pull_latest_global(
-            store, lane, preferred_round=preferred_round, preferred_digest=preferred_digest,
+            store, lane, preferred_round=eff_pref_round, preferred_digest=eff_pref_digest,
         )
         global_state = synced.state
+        if locked_win is None:
+            store.lock_window_global(
+                lane.value, widx, round_index=global_state.round_index, digest=global_state.digest,
+            )
     except FileNotFoundError:
         return {"status": "error", "reason": "missing_global"}
 
@@ -1017,7 +1028,15 @@ def run_validator_window(
             for hk, entry in (committed_entries or {}).items()
             if getattr(entry, "repo", "")
         }
-        # Build & persist input-agreement receipt (V2) and pending candidate (V6).
+        # Build & persist input-agreement receipt (V2) with deterministic signed shares (Issue 9).
+        initial_shares = {
+            hk: round(float(sh), 6)
+            for hk, sh in power_normalize(
+                {hk: float(rounded_scores.get(hk, 0.0)) for hk in result.used},
+                power=power,
+            ).items()
+            if float(sh) > 0.0
+        }
         receipt = build_receipt(
             lane=lane.value,
             round_index=target_round,
@@ -1029,6 +1048,7 @@ def run_validator_window(
             window=widx,
             available_updates=available_digests,
             update_repos=committed_repos,
+            shares=initial_shares,
         )
         if signer is not None:
             receipt = sign_receipt(receipt, signer)
@@ -1049,6 +1069,7 @@ def run_validator_window(
                 raw_scores=receipt.raw_scores,
                 update_repos=receipt.update_repos,
                 params_digest=receipt.params_digest,
+                shares=receipt.shares,
             )
 
         store.put_pending_global(lane.value, candidate.round_index, agg_out)
@@ -1433,6 +1454,13 @@ def _continue_pending_consensus(
                         pending["remerge_complete"] = False
                         pending["remerged_used"] = []
 
+                # Issue 9: Compute deterministic final payout shares from consensus-agreed scores
+                # and sign them inside agreed_receipt so all agreeing validators pay identically.
+                agreed_shares = {
+                    hk: round(float(sh), 6)
+                    for hk, sh in power_normalize(agreed_positive, power=power).items()
+                    if float(sh) > 0.0
+                }
                 agreed_receipt = build_receipt(
                     lane=lane.value,
                     round_index=target_round,
@@ -1445,6 +1473,7 @@ def _continue_pending_consensus(
                     available_updates=agreed_digests,
                     raw_scores=raw_sc_map,
                     update_repos=merged_repos,
+                    shares=agreed_shares,
                 )
                 receipt_changed = (
                     agreed_receipt.merge_digest != receipt.merge_digest
@@ -1470,6 +1499,7 @@ def _continue_pending_consensus(
                             raw_scores=agreed_receipt.raw_scores,
                             update_repos=agreed_receipt.update_repos,
                             params_digest=agreed_receipt.params_digest,
+                            shares=agreed_receipt.shares,
                         )
                     reconciled_scores = agreed_positive
                     reconciled_used = sorted(agreed_positive)
@@ -1477,6 +1507,7 @@ def _continue_pending_consensus(
                     pending["receipt"] = receipt.to_dict()
                     pending["reconciled_scores"] = reconciled_scores
                     pending["reconciled_used"] = reconciled_used
+                    pending["agreed_shares"] = agreed_shares
                     pending["agreed_digests"] = agreed_digests_map
                     pending["committed_repos"] = merged_repos
                     reconciled_env = {"proposer": proposer, "receipt": receipt.to_dict()}
@@ -1608,7 +1639,7 @@ def _continue_pending_consensus(
     # miners ranked 11+ are never punished as absent.
     eff_scores = reconciled_scores if reconciled_scores is not None else score_map
     delivered_all = set(pending.get("delivered_hotkeys") or ()) | set(score_map) | set(eff_scores)
-    _, final_shares = _apply_final_peers(
+    _, local_shares = _apply_final_peers(
         peers_file,
         active_scores=eff_scores,
         sync_scores=sync_scores,
@@ -1617,6 +1648,23 @@ def _continue_pending_consensus(
         power=power,
         target_round=target_round,
         delivered_hotkeys=delivered_all,
+    )
+    # Issue 9: Under multi-validator consensus, pay the exact consensus-signed shares from
+    # the agreed receipt so validators whose votes match ALWAYS emit identical chain weights,
+    # independent of local peers.json history or optional local PoC corpora.
+    signed_shares_map = (
+        {str(k): float(v) for k, v in (pending.get("agreed_shares") or {}).items() if float(v) > 0.0}
+        if isinstance(pending.get("agreed_shares"), dict) and pending.get("agreed_shares")
+        else (
+            {str(h): float(s) for h, s in receipt.shares if float(s) > 0.0}
+            if (quorum >= 2 and receipt.shares)
+            else {}
+        )
+    )
+    final_shares = (
+        signed_shares_map
+        if (consensus_status == "publish" and signed_shares_map)
+        else local_shares
     )
     report["shares"] = final_shares
 

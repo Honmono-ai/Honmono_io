@@ -87,15 +87,33 @@ def _hf_repo_configured() -> bool:
     return bool((os.environ.get("HONMONO_DT_HF_REPO") or DT_HF_REPO or "").strip())
 
 
-def _sync_miner_global(store: FileStore, lane: Lane, chain: Chain):
-    """Pull published θ. Offline stores may bootstrap; live HF miners may not invent θ_0."""
-    announced = preferred_global_from_chain(chain, lane)
-    preferred = None if announced is None else int(announced.round_index)
-    preferred_digest = None if announced is None else str(announced.digest)
+def _sync_miner_global(
+    store: FileStore, lane: Lane, chain: Chain, *, window: int | None = None,
+):
+    """Pull published θ with window-boundary locking (Issue 3).
+
+    Once window ``w`` has started on ``(round, digest)``, stay pinned to that exact model
+    until window ``w + 1`` so a mid-window global update never invalidates in-flight work.
+    """
+    locked = (
+        store.get_window_global(lane.value, int(window))
+        if window is not None
+        else None
+    )
+    if locked is not None:
+        preferred, preferred_digest = locked
+    else:
+        announced = preferred_global_from_chain(chain, lane)
+        preferred = None if announced is None else int(announced.round_index)
+        preferred_digest = None if announced is None else str(announced.digest)
     try:
         synced = pull_latest_global(
             store, lane, preferred_round=preferred, preferred_digest=preferred_digest,
         )
+        if window is not None and locked is None:
+            store.lock_window_global(
+                lane.value, int(window), round_index=synced.round_index, digest=synced.digest,
+            )
         return synced, preferred
     except FileNotFoundError:
         if _hf_repo_configured():
@@ -104,6 +122,10 @@ def _sync_miner_global(store: FileStore, lane: Lane, chain: Chain):
         synced = pull_latest_global(
             store, lane, preferred_round=preferred, preferred_digest=preferred_digest,
         )
+        if window is not None and locked is None:
+            store.lock_window_global(
+                lane.value, int(window), round_index=synced.round_index, digest=synced.digest,
+            )
         return synced, preferred
 
 
@@ -234,7 +256,7 @@ def miner_tick(
     block = chain.block()
     widx = window_index(block, cfg)
     try:
-        synced, preferred = _sync_miner_global(store, lane, chain)
+        synced, preferred = _sync_miner_global(store, lane, chain, window=widx)
     except FileNotFoundError:
         return {"status": "error", "block": block, "role": "miner", "reason": "missing_global"}
 

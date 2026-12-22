@@ -324,6 +324,35 @@ class FileStore:
         dest = self.root / "miner" / "committed" / lane / f"r{int(round_index)}" / safe
         return dest if dest.is_dir() else None
 
+    def lock_window_global(
+        self, lane: str, window: int, *, round_index: int, digest: str,
+    ) -> Path:
+        """Pin ``(round_index, digest)`` for window ``w`` so model swaps only apply next window (Issue 3)."""
+        dest = self.root / "window_globals" / lane
+        dest.mkdir(parents=True, exist_ok=True)
+        path = dest / f"w{int(window)}.json"
+        if not path.is_file():
+            payload = {
+                "window": int(window),
+                "round": int(round_index),
+                "digest": str(digest).strip().lower(),
+            }
+            path.write_text(json.dumps(payload, indent=2, sort_keys=True), encoding="utf-8")
+        return path
+
+    def get_window_global(self, lane: str, window: int) -> tuple[int, str] | None:
+        """Return locked ``(round_index, digest)`` for window ``w``, or ``None`` if unlocked (Issue 3)."""
+        path = self.root / "window_globals" / lane / f"w{int(window)}.json"
+        if not path.is_file():
+            return None
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+            if isinstance(data, dict) and data.get("round") is not None:
+                return int(data["round"]), str(data.get("digest") or "").strip().lower()
+        except (ValueError, TypeError, json.JSONDecodeError):
+            pass
+        return None
+
     def miner_commit_state(self, hotkey: str, window: int) -> dict[str, Any]:
         """Shared multi-lane commit state for one hotkey in one window (V3)."""
         safe = re.sub(r"[^A-Za-z0-9._-]+", "_", hotkey)[:96] or "unknown"

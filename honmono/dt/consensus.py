@@ -12,8 +12,10 @@ from typing import Any
 from honmono.core.hashing import canonical_json, short_digest
 from honmono.dt.constants import (
     DT_MAX_PLAUSIBLE_SCORE,
+    DT_MAX_VALIDATOR_STAKE_SHARE,
     DT_QUORUM_STAKE_FRACTION,
     DT_SCORE_DECIMALS,
+    DT_SCORE_DISAGREEMENT_CAP,
     MECHANISM_DT,
     scoring_params_digest,
 )
@@ -44,6 +46,7 @@ class MergeReceipt:
     update_repos: tuple[tuple[str, str], ...] = ()
     mechanism: str = MECHANISM_DT
     params_digest: str = ""
+    shares: tuple[tuple[str, float], ...] = ()
 
     def to_dict(self) -> dict[str, Any]:
         payload: dict[str, Any] = {
@@ -60,6 +63,8 @@ class MergeReceipt:
         }
         if self.params_digest:
             payload["params_digest"] = self.params_digest
+        if self.shares:
+            payload["shares"] = [[h, s] for h, s in self.shares]
         if self.available_updates:
             payload["available_updates"] = [[h, d] for h, d in self.available_updates]
         if self.raw_scores:
@@ -90,6 +95,9 @@ class MergeReceipt:
         repos = tuple(
             (str(a), str(b)) for a, b in (data.get("update_repos") or ())
         )
+        shares_rows = tuple(
+            (str(a), float(b)) for a, b in (data.get("shares") or ())
+        )
         return cls(
             lane=str(data.get("lane") or ""),
             round_index=int(data.get("round") or 0),
@@ -107,6 +115,7 @@ class MergeReceipt:
             update_repos=repos,
             mechanism=str(data.get("mechanism") or ""),
             params_digest=str(data.get("params_digest") or ""),
+            shares=shares_rows,
         )
 
 
@@ -121,14 +130,9 @@ def compute_merge_digest(
     scores: Mapping[str, float],
     window: int = 0,
     params_digest: str = "",
+    shares: Mapping[str, float] | None = None,
 ) -> str:
-    """Canonical hash over agreed inputs: sorted contributors + digests + rounded scores (V2/F16).
-
-    Deliberately excludes ``next_digest`` so bit-level CPU float differences
-    cannot split honest validators that agree on inputs and rounded scores.
-    Includes ``params_digest`` when supplied so validators running altered payout/scoring
-    knobs cannot silently agree with honest validators (F16).
-    """
+    """Canonical hash over agreed inputs + final payout shares + settings fingerprint (V2/F16/Issue 9)."""
     del next_digest  # informational only; never part of consensus identity (V2)
     used_sorted = tuple(sorted(str(h) for h in used))
     updates = tuple(
@@ -150,6 +154,14 @@ def compute_merge_digest(
     }
     if params_digest:
         payload["params_digest"] = str(params_digest).strip().lower()
+    if shares:
+        share_rows = sorted(
+            (str(hk), round(float(v), 6))
+            for hk, v in shares.items()
+            if math.isfinite(float(v)) and float(v) > 0.0
+        )
+        if share_rows:
+            payload["shares"] = [[h, s] for h, s in share_rows]
     return hashlib.sha256(canonical_json(payload)).hexdigest()
 
 
@@ -167,6 +179,7 @@ def build_receipt(
     raw_scores: Mapping[str, float] | None = None,
     update_repos: Mapping[str, str] | None = None,
     params_digest: str | None = None,
+    shares: Mapping[str, float] | None = None,
 ) -> MergeReceipt:
     used_sorted = tuple(sorted(str(h) for h in used))
     updates = tuple(
@@ -184,6 +197,13 @@ def build_receipt(
     repo_rows = tuple(
         sorted((str(k), str(v)) for k, v in (update_repos or {}).items() if str(v).strip())
     )
+    share_rows = tuple(
+        sorted(
+            (str(k), round(float(v), 6))
+            for k, v in (shares or {}).items()
+            if math.isfinite(float(v)) and float(v) > 0.0
+        )
+    )
     p_dig = scoring_params_digest() if params_digest is None else str(params_digest).strip().lower()
     merge = compute_merge_digest(
         lane=lane,
@@ -195,6 +215,7 @@ def build_receipt(
         scores=dict(score_rows),
         window=window,
         params_digest=p_dig,
+        shares=dict(share_rows) if share_rows else None,
     )
     return MergeReceipt(
         lane=str(lane),
@@ -210,6 +231,7 @@ def build_receipt(
         raw_scores=raw_rows,
         update_repos=repo_rows,
         params_digest=p_dig,
+        shares=share_rows,
     )
 
 
@@ -281,6 +303,49 @@ def _weighted_median(pairs: Sequence[tuple[float, float]]) -> float:
     return ordered[-1][0]
 
 
+def _capped_weights(
+    raw_weights: Sequence[float],
+    *,
+    max_share: float = DT_MAX_VALIDATOR_STAKE_SHARE,
+) -> list[float]:
+    """Cap any single validator's weight share so >50% stake cannot unilaterally dictate scores (Issue 4).
+
+    - With 2 validators: each gets 50% (exact midpoint instead of 51% winner-take-all).
+    - With >=3 validators: iterative water-filling caps each validator at ``max_share`` (default 45%).
+    """
+    n = len(raw_weights)
+    if n == 0:
+        return []
+    cleaned = [max(0.0, float(w)) for w in raw_weights]
+    total = sum(cleaned)
+    if total <= 0.0:
+        return [1.0 / n] * n
+    if n == 1:
+        return [1.0]
+    if n == 2:
+        # Both must have positive weight to participate; equal 50/50 avoids single-validator dictation.
+        return [0.5 if w > 0.0 else 0.0 for w in cleaned]
+    cap = max(1.0 / n, min(0.49, float(max_share)))
+    shares = [w / total for w in cleaned]
+    fixed = [False] * n
+    for _ in range(n):
+        over = [i for i in range(n) if not fixed[i] and shares[i] > cap + 1e-12]
+        if not over:
+            break
+        for i in over:
+            shares[i] = cap
+            fixed[i] = True
+        remaining_budget = max(0.0, 1.0 - sum(shares[i] for i in range(n) if fixed[i]))
+        free_idx = [i for i in range(n) if not fixed[i]]
+        free_sum = sum(cleaned[i] for i in free_idx)
+        if not free_idx or free_sum <= 0.0:
+            break
+        for i in free_idx:
+            shares[i] = remaining_budget * (cleaned[i] / free_sum)
+    s = sum(shares)
+    return [x / s for x in shares] if s > 0.0 else [1.0 / n] * n
+
+
 def reconcile_inputs(
     local: MergeReceipt,
     peers: Sequence[MergeReceipt],
@@ -288,26 +353,48 @@ def reconcile_inputs(
     quorum: int,
     stake_by_hotkey: Mapping[str, float] | None = None,
     stake_fraction: float | None = None,
+    max_validator_share: float | None = None,
+    disagreement_cap: float | None = None,
 ) -> tuple[dict[str, str], dict[str, float]] | None:
-    """Agree on the update set (stake-majority seen) and rounded scores before merging (V2).
+    """Agree on the update set and capped-median scores with rough-agreement checks (V2/F1/Issue 4/9).
 
-    Returns ``(agreed_update_digests, agreed_rounded_scores)`` when at least ``quorum``
-    validators have reported, else ``None``.
+    - Rejects peer receipts missing or mismatching ``params_digest`` (Issue 9).
+    - Caps any single validator's weight in the median (default 45% for >=3 validators, 50% for 2) so
+      one majority-stake validator cannot unilaterally set every score (Issue 4).
+    - Requires >= ``quorum`` validators and >50% of capped weight to agree within ``disagreement_cap``
+      of the median AND (for positive scores) to agree that the score is positive (Issue 4).
     """
-    all_receipts = _dedup_receipts(local, peers)
+    deduped = _dedup_receipts(local, peers)
+    # Issue 9: Reject receipts with missing or mismatched settings fingerprint.
+    want_params = local.params_digest.strip().lower()
+    if want_params:
+        all_receipts = [
+            r for r in deduped if r.params_digest.strip().lower() == want_params
+        ]
+    else:
+        all_receipts = deduped
     if len(all_receipts) < max(1, int(quorum)):
         return None
     use_stake = bool(stake_by_hotkey and any(r.proposer in stake_by_hotkey for r in all_receipts))
-    weights = [
+    raw_weights = [
         _receipt_weight(r, stake_by_hotkey) if use_stake else 1.0
         for r in all_receipts
     ]
+    if sum(raw_weights) <= 0.0:
+        return None
+    cap_share = float(
+        DT_MAX_VALIDATOR_STAKE_SHARE if max_validator_share is None else max_validator_share
+    )
+    weights = _capped_weights(raw_weights, max_share=cap_share)
     total_w = sum(weights)
     if total_w <= 0.0:
         return None
     frac = float(DT_QUORUM_STAKE_FRACTION if stake_fraction is None else stake_fraction)
+    spread_cap = float(
+        DT_SCORE_DISAGREEMENT_CAP if disagreement_cap is None else disagreement_cap
+    )
 
-    # 1) Update set agreement: keep (hotkey, digest) observed by majority stake & >= quorum.
+    # 1) Update set agreement: keep (hotkey, digest) observed by majority capped weight & >= quorum.
     obs_weight: dict[tuple[str, str], float] = {}
     obs_count: dict[tuple[str, str], int] = {}
     for receipt, w in zip(all_receipts, weights, strict=True):
@@ -322,19 +409,16 @@ def reconcile_inputs(
             obs_count[pair] = obs_count.get(pair, 0) + 1
 
     agreed_digests: dict[str, str] = {}
-    # Pick at most one digest per hotkey (the one with majority weight).
     by_hk: dict[str, list[tuple[str, float, int]]] = {}
     for (hk, dig), w in obs_weight.items():
         by_hk.setdefault(hk, []).append((dig, w, obs_count[(hk, dig)]))
     for hk, cands in sorted(by_hk.items()):
         best_dig, best_w, best_c = max(cands, key=lambda x: (x[1], x[2], x[0]))
-        if best_c >= max(1, int(quorum)) and best_w > total_w / 2.0 and (best_w / total_w) >= frac:
+        if best_c >= max(1, int(quorum)) and best_w > total_w / 2.0 and (best_w / total_w) >= frac - 1e-12:
             agreed_digests[hk] = best_dig
 
-    # 2) Score agreement (F1): stake-weighted median over each validator's immutable raw_scores,
-    # REQUIRING >50% of reporting stake AND >= quorum to have ACTUALLY SCORED that (hk, dig)
-    # with a plausible finite score. A miner blocked by majority stake (missing from their
-    # raw_scores) can NEVER be forced through by a small minority or rogue validator.
+    # 2) Score agreement (F1 + Issue 4): capped-weight median over immutable raw_scores with
+    # plausible-score bound, majority-scored requirement, positive-agreement check, and spread cap.
     max_sc = float(DT_MAX_PLAUSIBLE_SCORE)
     score_samples: dict[str, list[tuple[float, float]]] = {}
     score_weight: dict[str, float] = {}
@@ -352,15 +436,30 @@ def reconcile_inputs(
 
     agreed_scores: dict[str, float] = {}
     final_digests: dict[str, str] = {}
+    q_min = max(1, int(quorum))
     for hk in sorted(agreed_digests):
         samples = score_samples.get(hk)
         sw = score_weight.get(hk, 0.0)
         sc = score_count.get(hk, 0)
         if not samples:
             continue
-        if sc < max(1, int(quorum)) or sw <= total_w / 2.0 or (sw / total_w) < frac - 1e-12:
+        if sc < q_min or sw <= total_w / 2.0 or (sw / total_w) < frac - 1e-12:
             continue
-        agreed_scores[hk] = round(_weighted_median(samples), int(DT_SCORE_DECIMALS))
+        med = _weighted_median(samples)
+        # Issue 4: Require rough agreement — at least quorum validators and >50% of participating
+        # capped weight must lie within spread_cap of the median.
+        close_w = sum(w for val, w in samples if abs(val - med) <= spread_cap + 1e-12)
+        close_c = sum(1 for val, _w in samples if abs(val - med) <= spread_cap + 1e-12)
+        if close_c < q_min or close_w <= sw / 2.0:
+            continue
+        # Issue 4: For positive scores, require >= quorum validators & >50% capped weight to
+        # agree that the update is actually positive (a single high outlier cannot flip negatives).
+        if med > 0.0:
+            pos_w = sum(w for val, w in samples if val > 0.0)
+            pos_c = sum(1 for val, _w in samples if val > 0.0)
+            if pos_c < q_min or pos_w <= sw / 2.0:
+                continue
+        agreed_scores[hk] = round(med, int(DT_SCORE_DECIMALS))
         final_digests[hk] = agreed_digests[hk]
 
     return final_digests, agreed_scores
@@ -482,6 +581,9 @@ def receipt_merge_digest_valid(receipt: MergeReceipt) -> bool:
     for _h, sc in receipt.raw_scores:
         if not math.isfinite(float(sc)) or abs(float(sc)) > max_sc:
             return False
+    for _h, sh in receipt.shares:
+        if not math.isfinite(float(sh)) or float(sh) < 0.0 or float(sh) > 1.0 + 1e-6:
+            return False
     recomputed = compute_merge_digest(
         lane=receipt.lane,
         round_index=receipt.round_index,
@@ -491,18 +593,13 @@ def receipt_merge_digest_valid(receipt: MergeReceipt) -> bool:
         scores={str(h): float(s) for h, s in receipt.scores},
         window=receipt.window,
         params_digest=receipt.params_digest,
+        shares={str(h): float(s) for h, s in receipt.shares} if receipt.shares else None,
     )
     return receipt.merge_digest.strip().lower() == recomputed.lower()
 
 
 def receipt_signing_payload(receipt: MergeReceipt) -> bytes:
-    """Canonical SHA-256 signing payload covering EVERY receipt field except ``signature`` (G2/1.5.0/F16).
-
-    Includes ``mechanism``, ``params_digest``, ``round``, ``window``, ``proposer``,
-    ``parent_digest``, ``next_digest``, ``merge_digest``, ``used``, ``update_digests``,
-    ``scores``, ``available_updates``, ``raw_scores``, and ``update_repos`` so neither a
-    relay nor an altered/un-upgraded validator can tamper with any field or scoring knob.
-    """
+    """Canonical SHA-256 signing payload covering all receipt fields except signature (Issue 9)."""
     body: dict[str, Any] = {
         "v": 3,
         "mechanism": str(receipt.mechanism),
@@ -528,6 +625,8 @@ def receipt_signing_payload(receipt: MergeReceipt) -> bytes:
     }
     if receipt.params_digest:
         body["params_digest"] = str(receipt.params_digest).strip().lower()
+    if receipt.shares:
+        body["shares"] = [[str(h), round(float(s), 6)] for h, s in receipt.shares]
     digest = hashlib.sha256(canonical_json(body)).hexdigest()
     return f"honmono:receipt:v3:{digest}".encode()
 
@@ -545,6 +644,7 @@ def sign_receipt(receipt: MergeReceipt, signer: Any) -> MergeReceipt:
             scores={str(h): float(s) for h, s in receipt.scores},
             window=receipt.window,
             params_digest=receipt.params_digest,
+            shares={str(h): float(s) for h, s in receipt.shares} if receipt.shares else None,
         )
     mech = str(receipt.mechanism or MECHANISM_DT)
     unsigned = MergeReceipt(
@@ -564,6 +664,7 @@ def sign_receipt(receipt: MergeReceipt, signer: Any) -> MergeReceipt:
         update_repos=receipt.update_repos,
         mechanism=mech,
         params_digest=receipt.params_digest,
+        shares=receipt.shares,
     )
     signature = signer.sign(receipt_signing_payload(unsigned))
     return MergeReceipt(
@@ -583,6 +684,7 @@ def sign_receipt(receipt: MergeReceipt, signer: Any) -> MergeReceipt:
         update_repos=unsigned.update_repos,
         mechanism=unsigned.mechanism,
         params_digest=unsigned.params_digest,
+        shares=unsigned.shares,
     )
 
 
@@ -595,6 +697,8 @@ def receipt_signature_ok(
     if not receipt_merge_digest_valid(receipt):
         return False
     if require and str(receipt.mechanism or "") != MECHANISM_DT:
+        return False
+    if require and not str(receipt.params_digest or "").strip():
         return False
     if receipt.mechanism and str(receipt.mechanism) != MECHANISM_DT:
         return False

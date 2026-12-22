@@ -60,19 +60,30 @@ def report_endpoint() -> str | None:
     return f"{base}/v1/admin/dt/round" if base else None
 
 
-def receipt_post_endpoint() -> str | None:
+def receipt_post_endpoint(*, has_token: bool = False) -> str | None:
     base = _api_base()
-    return f"{base}/v1/admin/dt/receipt" if base else None
+    if not base:
+        return None
+    # Issue 7: Any permitted validator can submit signed receipts publicly without an owner token.
+    return f"{base}/v1/admin/dt/receipt" if has_token else f"{base}/v1/dt/receipt"
 
 
-def receipt_list_endpoint() -> str | None:
+def receipt_list_endpoint(*, has_token: bool = False) -> str | None:
     base = _api_base()
-    return f"{base}/v1/admin/dt/receipts" if base else None
+    if not base:
+        return None
+    return f"{base}/v1/admin/dt/receipts" if has_token else f"{base}/v1/dt/receipts"
 
 
-def pin_attestation_endpoint() -> str | None:
+def pin_attestation_endpoint(*, has_token: bool = False) -> str | None:
     base = _api_base()
-    return f"{base}/v1/admin/dt/pin-attestation" if base else None
+    if not base:
+        return None
+    return (
+        f"{base}/v1/admin/dt/pin-attestation"
+        if has_token
+        else f"{base}/v1/dt/pin-attestation"
+    )
 
 
 def globals_endpoint() -> str | None:
@@ -181,12 +192,12 @@ def push_dt_receipt(
     proposer: str,
     receipt_payload: dict[str, Any],
 ) -> bool:
-    """Relay a signed validator MergeReceipt via honmono-api (no shared HF write token; D12)."""
-    url = receipt_post_endpoint()
+    """Relay a signed validator MergeReceipt via honmono-api (permissionless with sr25519 permit; Issue 7)."""
     from honmono.dt.allowlist import api_auth_token
 
     token = api_auth_token()
-    if not url or not token:
+    url = receipt_post_endpoint(has_token=bool(token))
+    if not url:
         return False
     body = {
         "lane": str(lane),
@@ -199,12 +210,13 @@ def push_dt_receipt(
             else receipt_payload
         ),
     }
+    headers = {"Authorization": f"Bearer {token}"} if token else None
     try:
         resp = _request_with_retry(
             "POST",
             url,
             json=body,
-            headers={"Authorization": f"Bearer {token}"},
+            headers=headers,
             timeout=10.0,
         )
         if resp is None or resp.status_code >= 400:
@@ -224,22 +236,23 @@ def pull_dt_receipts(
     *,
     window: int | None = None,
 ) -> list[dict[str, Any]]:
-    """Fetch peer validator signed receipts from honmono-api (D12)."""
-    url = receipt_list_endpoint()
+    """Fetch peer validator signed receipts from honmono-api (public read supported; Issue 7)."""
     from honmono.dt.allowlist import api_auth_token
 
     token = api_auth_token()
-    if not url or not token:
+    url = receipt_list_endpoint(has_token=bool(token))
+    if not url:
         return []
     params: dict[str, Any] = {"lane": str(lane), "round": int(round_index)}
     if window is not None:
         params["window"] = int(window)
+    headers = {"Authorization": f"Bearer {token}"} if token else None
     try:
         resp = _request_with_retry(
             "GET",
             url,
             params=params,
-            headers={"Authorization": f"Bearer {token}"},
+            headers=headers,
             timeout=10.0,
         )
         if resp is None or resp.status_code >= 400:
@@ -255,19 +268,20 @@ def pull_dt_receipts(
 
 
 def push_dt_pin_attestation(attestation: dict[str, Any]) -> bool:
-    """Post a validator pin attestation after verifying a published θ against local pending merge (H3)."""
-    url = pin_attestation_endpoint()
+    """Post a validator pin attestation verifying a published θ (tokenless sr25519 supported; Issue 7)."""
     from honmono.dt.allowlist import api_auth_token
 
     token = api_auth_token()
-    if not url or not token:
+    url = pin_attestation_endpoint(has_token=bool(token))
+    if not url:
         return False
+    headers = {"Authorization": f"Bearer {token}"} if token else None
     try:
         resp = _request_with_retry(
             "POST",
             url,
             json=dict(attestation),
-            headers={"Authorization": f"Bearer {token}"},
+            headers=headers,
             timeout=10.0,
             max_attempts=2,
         )

@@ -18,7 +18,7 @@ Score miner updates on your private holdout, reach median consensus with peer va
 
 - **Zero-config mainnet Docker image:** `bateesa/validatot:latest` ships as a hardened, compiled, shell-less container (`uid 10001`, `--read-only`) with all mainnet defaults baked in (`netuid=140`, `finney`, `honmonolabo/monodetector`, `https://api.honmono.io`, quorum `2`). Supply only your token, private holdout secret, wallet, and holdout mount.
 - **One process for all 3 lanes:** Handles `scan`, `photo`, and `digital`, burns unpublished thirds, sets weights **once per window**, and runs `Keeper` (retrying refused newest vectors after the 100-block limit).
-- **No shared Hugging Face write token:** Validators run **read-only** on Hugging Face and exchange sr25519-signed receipts via `api.honmono.io` with their individual `HONMONO_VALIDATOR_TOKEN`. Once active-reporting stake quorum agrees (`≥2` validators, `>50%` of reporting stake, `≥20%` total permit-stake floor), `honmono-api`'s `dt-publisher` merges and publishes `θ_{t+1}` and serves signed receipts on `GET /v1/dt/globals`.
+- **No shared Hugging Face write token & permissionless permit voting:** Validators run **read-only** on Hugging Face and exchange sr25519-signed receipts (covering final payout `shares` and full `params_digest`) via `api.honmono.io`. Any validator with an on-chain `validator_permit` can vote (`POST /v1/dt/receipt`) and audit all votes (`GET /v1/dt/receipts`) without requiring an owner-issued token (`HONMONO_VALIDATOR_TOKEN` is optional for authenticated admin endpoints). Median reconciliation caps any single validator's weight at 45% and requires rough agreement; every non-genesis model (`round >= 1`) requires validator quorum and applies only at window boundaries.
 - **Independent private holdout & fast scoring:** Keep your own local holdout and local secret (rotated per hotkey). Single-pass evaluation + cached parent metrics (**4.8× fewer forwards total**); pending consensus polls never re-score or re-slash.
 - **Hardened against gaming:** Strict committing-hotkey/manifest binding, pinned size-checked downloads (`≤1.25×` parent weights, `model.safetensors` + `manifest.json` only, auto-pruned), pairwise (`≥0.90`) + subspace (`≥0.965`) anti-copy, and fail-closed allowlist.
 
@@ -28,7 +28,7 @@ Score miner updates on your private holdout, reach median consensus with peer va
 |---|---|
 | Machine | Docker + 6+ CPU cores, 12–32 GB RAM, NVMe — **NVIDIA GPU (`bateesa/validatot:gpu`) recommended for large mainnet subnets** |
 | Wallet | Registered hotkey on netuid **140** (or **737** testnet) with `validator_permit = true` (mount hotkey + `coldkeypub.txt` only — never copy private coldkeys) |
-| API token | Individual `HONMONO_VALIDATOR_TOKEN` issued from `https://honmono.io/admin` → **Validator tokens** |
+| API token | Optional `HONMONO_VALIDATOR_TOKEN` (from `https://honmono.io/admin` → **Validator tokens**); any permitted validator can also vote permissionlessly via sr25519 on `POST /v1/dt/receipt` |
 | Holdout | Local private `/var/lib/honmono/holdout` (`{scan,photo,digital}/{authentic,forged,masks}`, ≥256 pages — **1,000+ pages recommended** so scoring & disjoint gate splits rotate cleanly @ 512 px) + local `HONMONO_DT_HOLDOUT_SECRET` |
 | PoC corpora | Optional `/var/lib/honmono/corpora` for active Proof of Compute (without it, PoC applies the `0.25` floor uniformly) |
 | Hugging Face | `honmonolabo/monodetector` read-only (baked in; only owner/publisher hosts set `HONMONO_DT_HF_TOKEN`) |
