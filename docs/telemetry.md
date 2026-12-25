@@ -57,8 +57,8 @@ wandb login
 The admin will allow miners before they can be paid. Validators pull that gate each window from the API. Grafana shows `honmono_dt_miners_blocked` plus the reward leaderboard tables.
 
 ```bash
-export HONMONO_API_URL=http://127.0.0.1:8080
-export HONMONO_BOOTSTRAP_TOKEN=dev-bootstrap-change-me
+export HONMONO_API_URL=https://api.honmono.io
+export HONMONO_VALIDATOR_TOKEN=<your-validator-token>
 # optional cache path (written after each successful pull)
 export HONMONO_DT_ALLOWLIST_PATH=~/.honmono/dt_allowlist.json
 ```
