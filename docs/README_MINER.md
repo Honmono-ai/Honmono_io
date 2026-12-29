@@ -31,7 +31,7 @@ Train Honmono's shared `doc_forensic` detector (`convnext_atto`) on `scan`, `pho
 | Training dataset access | **1 TAO** sent to `5Ft46GzDDo9NdPXxpE4sA4CWRpbQ3wtpxH6E2RQkYdgF7YQV` — **pay from the coldkey that owns your miner hotkey** so we can match your payment |
 | Approval | Admin allowlist approval before receiving payouts |
 | Hugging Face | Your own model repo (`HONMONO_DT_MINER_HF_REPO`, **≤46 chars** to fit 3-lane 128-byte `dt2`) + write token (`HONMONO_DT_MINER_HF_TOKEN`) |
-| Data | Real pages under `HONMONO_DATA_ROOT` (`HONMONO_DT_COMMERCIAL_ONLY=1` on mainnet) |
+| Data | **All required full-size datasets for your chosen lane** (`HONMONO_DT_COMMERCIAL_ONLY=0` default, `HONMONO_DT_REQUIRE_ALL_LANE_DATASETS=1`). Do **not** use `--smoke`. |
 
 > **Program notice:** We're starting with distributed training of forged-document detector models. Training specs, scoring, and dates will be posted in **`#announcements`**.
 >
@@ -82,7 +82,7 @@ btcli subnet metagraph --netuid 140 --network finney
 
 ### Step 3 — Configure `.env`
 
-Create your own Hugging Face model repo (e.g. `your-org/honmono-updates`) and write token, then set:
+Create your own Hugging Face model repo (e.g. `your-org/honmono-updates`) and write token, accept the instant auto-gated license on [`Scam-AI/AIForge-Doc-v1`](https://huggingface.co/datasets/Scam-AI/AIForge-Doc-v1) and [`Scam-AI/AIForge-Doc-v2`](https://huggingface.co/datasets/Scam-AI/AIForge-Doc-v2), then set:
 
 ```bash
 HONMONO_WALLET_NAME=miner
@@ -91,31 +91,43 @@ HONMONO_DT_HF_REPO=honmonolabo/monodetector
 HONMONO_API_URL=https://api.honmono.io
 HONMONO_DT_MINER_HF_REPO=your-org/honmono-updates
 HONMONO_DT_MINER_HF_TOKEN=hf_...
+HF_TOKEN=hf_...                               # needed to pull auto-gated AIForge-Doc-v1/v2
 HONMONO_DATA_ROOT=/path/to/honmono-corpora
+HONMONO_DT_COMMERCIAL_ONLY=0                  # default: all lane datasets active
+HONMONO_DT_REQUIRE_ALL_LANE_DATASETS=1        # default: all required lane datasets enforced
 HONMONO_DT_REQUIRE_REAL_DATA=1
 HONMONO_DT_ALLOW_SYNTHETIC=0
 ```
 
-### Step 4 — Mount training data
+### Step 4 — Download & verify ALL required datasets for your lane(s)
 
-Always load `.env` into your shell first (`set -a; source .env; set +a`) and pass a **unique random `--seed`** so your generated pages do not duplicate another miner's pages (F6):
+> **Mandatory full-lane rule:** Every miner MUST mount and train at full capacity on **all required full-size datasets** for their chosen lane (do **not** use `--smoke`). Submissions missing datasets, using undersized/truncated folders, freezing the backbone, or running fewer than `20` steps are rejected **before model evaluation** (`0` evaluation, `0` reward).
+
+| Lane | Required full-size datasets (verified minimums) |
+|---|---|
+| `scan` (**6**) | `commercial_scan` (≥100), `aiforge_doc` (≥5,000), `aiforge_doc_v2` (≥2,000), `t_sroie` (≥1,200), `rtm` (≥2,500), `tamperflow` (≥1,800) |
+| `photo` (**4**) | `commercial_photo` (≥100), `tampered_ic13` (≥450), `rtm` (≥2,500), `realtext_v2` (≥10,000) |
+| `digital` (**5**) | `commercial_digital` (≥100), `realtext_v2` (≥10,000), `rtm` (≥2,500), `ostf` (≥500), `aiforge_doc` (≥5,000) |
+
+Always load `.env` into your shell first (`set -a; source .env; set +a`) and pass a **unique random `--seed`** for your generated commercial pack so your pages do not duplicate another miner's pages:
 
 ```bash
 set -a && source .env && set +a
 
-# Mainnet (commercially cleared data + unique per-miner seed + official dataset access):
+# 1. Generate local commercial baseline packs (scan, photo, digital) with a unique seed
 MINER_SEED=$(python3 -c 'import secrets; print(secrets.randbelow(10**9))')
 python scripts/generate_commercial_corpora.py --root "$HONMONO_DATA_ROOT" --per-class 64 --seed "$MINER_SEED"
-# Place your training dataset / official Idiap Zenodo FantasyID open split under "$HONMONO_DATA_ROOT"
 
-# Testnet / research only (optional non-commercial packs):
-# honmono dt datasets-pull --allow-noncommercial --smoke --names realtext_v2
+# 2. Download ALL required Hugging Face corpora (full splits — do NOT pass --smoke)
+honmono dt datasets-pull --include-large
 
-# Verify every lane has samples > 0:
+# 3. Verify every lane meets 100% dataset coverage and full-size minimums
 honmono dt datasets --lane scan
 honmono dt datasets --lane photo
 honmono dt datasets --lane digital
 ```
+
+Training batches are automatically **50/50 class-balanced (authentic / forged)** across all datasets in the lane and windowed per put tick so full multi-dataset lanes stay fast and OOM-free.
 
 ### Step 5 — Verify readiness
 
@@ -147,5 +159,7 @@ honmono dt miner-live --root ./dt-store --lane scan
 ## Quick Troubleshooting
 
 - `missing_global` → verify `HONMONO_DT_HF_REPO=honmonolabo/monodetector` and on-chain `dg2`.
-- `no_training_data` → verify `HONMONO_DATA_ROOT` and `honmono dt datasets --lane <lane>`.
-- Scored but unpaid → confirm admin allowlist approval, positive score (no MCC drop), and top-10 rank.
+- `missing_lane_datasets` / `blocked_incomplete_datasets` / `blocked_undersized_datasets` → run `honmono dt datasets-pull --include-large` (without `--smoke`) and `generate_commercial_corpora.py`, then check `honmono dt datasets --lane <lane>`.
+- `blocked_low_capacity` → ensure full-model training (do not freeze backbone layers; ≥50% trainable layers updated, top-2 layer energy ≤85%, `train_steps >= 20`).
+- `failed_poc` → ensure your update generalizes across your assigned shard and other shards on all lane datasets.
+- Scored but unpaid → confirm admin allowlist approval, positive Harmonic-Mean score (no MCC drop, no False Alarm spike >3%, no Balanced Accuracy drop >1%), and top-10 rank.

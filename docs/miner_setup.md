@@ -19,7 +19,7 @@ Product path is **DT** (mechanism `1.5.0-dt`): one shared detector per lane, min
 | Global θ | Read-only sync from public HF [`honmonolabo/monodetector`](https://huggingface.co/honmonolabo/monodetector) |
 | Miner repo | Host your revealed updates on **your** HF model repo: `HONMONO_DT_MINER_HF_REPO=<you>/<name>` + `HONMONO_DT_MINER_HF_TOKEN` |
 | Commitments | Window-scoped multi-lane `dt2` (packs `scan`, `photo`, `digital` into 1 on-chain slot, binding `model.safetensors` + `manifest.json`) |
-| Data | Commercially cleared corpora (`HONMONO_DATA_ROOT/commercial/{lane}` + `fantasyid` on mainnet; `HONMONO_DT_COMMERCIAL_ONLY=1` default on netuid 140) |
+| Data | **All required full-size datasets for your chosen lane** (`HONMONO_DT_COMMERCIAL_ONLY=0` default, `HONMONO_DT_REQUIRE_ALL_LANE_DATASETS=1`). Pull via `honmono dt datasets-pull --include-large` + `generate_commercial_corpora.py` (do **not** use `--smoke`). |
 | Eligibility | The admin must allow the hotkey before it can be paid |
 | Hardware | CPU works for starter/`doc_forensic`; GPU optional (`HONMONO_DT_DEVICE=cuda`) |
 
@@ -73,16 +73,22 @@ See [miner_caps.md](miner_caps.md) · [distributed_training.md](distributed_trai
 
 ```bash
 cp .env.example .env
-./scripts/set_network.sh test
-pip install -e '.[chain,torch,dev]'
-python scripts/generate_commercial_corpora.py --root "$HONMONO_DATA_ROOT" --per-class 64
+./scripts/set_network.sh main    # or test
+pip install -e '.[chain,torch]'
+set -a && source .env && set +a
+MINER_SEED=$(python3 -c 'import secrets; print(secrets.randbelow(10**9))')
+python scripts/generate_commercial_corpora.py --root "$HONMONO_DATA_ROOT" --per-class 64 --seed "$MINER_SEED"
+honmono dt datasets-pull --include-large
+honmono dt datasets --lane scan
 honmono dt doctor --miner --live
 honmono dt miner-live --root ./dt-store --lane all
 ```
 
-## Training tips
+## Training & anti-gaming rules
 
-Validators score you on private holdout pages you never see (`Score(Δ) = L(θ) − L(θ + β·Δ) + 0.5·ΔMCC + 0.25·Δmask`, with any MCC drop capping positive loss gain at `0`). Avoid overfitting or copying (pairwise `cosine ≥ 0.90`, subspace `cosine ≥ 0.965`, and stalled-round replays are blocked).
+- **All required lane datasets (full size):** Miners must mount and train on every required dataset for their lane (`scan`: 6, `photo`: 4, `digital`: 5). Missing datasets, `--smoke`/undersized folders, frozen-backbone / head-only updates, or `< 20` steps are rejected **before model evaluation** (`0` eval, `0` reward).
+- **Balanced 50/50 training:** `miner-live` automatically balances every batch 50% authentic / 50% forged across all lane datasets and caps decoded items per tick to prevent OOM.
+- **Harmonic-Mean holdout & per-dataset PoC:** Validators score each dataset slice independently (`Score = ΔLoss + 0.5·ΔMCC + 0.25·ΔMask`, zeroed on any MCC drop, False Alarm jump > 3%, or Balanced Accuracy drop > 1%) using Harmonic Mean across slices plus per-dataset Proof-of-Compute. Pairwise (`cosine ≥ 0.90`), subspace (`cosine ≥ 0.965`), and 5-round replay checks block copiers.
 
 ## Eligibility
 
