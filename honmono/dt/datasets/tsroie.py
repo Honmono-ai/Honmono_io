@@ -6,7 +6,13 @@ from collections.abc import Iterable
 from pathlib import Path
 
 from honmono.core.lanes import Lane
-from honmono.dt.datasets.base import DatasetLoader, list_images, sibling_mask
+from honmono.dt.datasets.base import (
+    DatasetLoader,
+    is_mask_path,
+    list_images,
+    mask_is_all_zero,
+    sibling_mask,
+)
 from honmono.dt.datasets.types import Domain, ForgerySample, Split
 
 
@@ -40,9 +46,13 @@ class TSroieLoader(DatasetLoader):
             None,
         )
         for img in list_images(images_dir):
-            if masks_dir is not None and masks_dir in img.parents:
+            if is_mask_path(img, root=root):
+                continue
+            if masks_dir is not None and (masks_dir == img.parent or masks_dir in img.parents):
                 continue
             mask = sibling_mask(img, [masks_dir] if masks_dir else None)
+            if mask is not None and mask_is_all_zero(mask):
+                mask = None
             label = 1 if mask is not None else 0
             yield ForgerySample(
                 image=img,
@@ -89,4 +99,6 @@ class TSroieLoader(DatasetLoader):
             candidate = self.root / name
             if candidate.is_dir():
                 return candidate
+        if split == Split.TRAIN and (self.root / "test").is_dir():
+            return self.root / "test"
         return self.root

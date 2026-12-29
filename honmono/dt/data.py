@@ -73,30 +73,56 @@ def _interleave_balanced(
     *,
     seed: int = 0,
 ) -> list[TrainItem]:
-    """Interleave items across all datasets so every dataset gets equal SGD coverage."""
+    """Interleave items across all datasets AND balance classes 50/50 (authentic/forged).
+
+    Several forged-only corpora (Doc-Protocol, AIForge-v2) have label=1 only; strict
+    50/50 authentic/forged alternation across multi-dataset streams prevents models
+    from developing a forged-class bias while still giving every dataset equal steps.
+    """
     non_empty = {k: list(v) for k, v in sorted(groups.items()) if v}
     if not non_empty:
         return []
-    if len(non_empty) == 1:
-        only = next(iter(non_empty.values()))
-        rng = random.Random(int(seed))
-        rng.shuffle(only)
-        return only
     rng = random.Random(int(seed))
-    for items in non_empty.values():
-        rng.shuffle(items)
-    lengths = sorted(len(v) for v in non_empty.values())
-    median_len = lengths[len(lengths) // 2]
-    max_len = lengths[-1]
-    # Balance every dataset up to min(max_len, max(32, 2 * median_len)) so small
-    # corpora are never drowned out by huge corpora without exploding epoch size.
-    target_per_dataset = max(1, min(max_len, max(32, median_len * 2)))
-    keys = list(non_empty.keys())
+    auth_by_ds: dict[str, list[TrainItem]] = {}
+    forged_by_ds: dict[str, list[TrainItem]] = {}
+    for key, items in non_empty.items():
+        auth = [it for it in items if int(it.label) == 0]
+        forged = [it for it in items if int(it.label) != 0]
+        if auth:
+            rng.shuffle(auth)
+            auth_by_ds[key] = auth
+        if forged:
+            rng.shuffle(forged)
+            forged_by_ds[key] = forged
+
+    def _round_robin(by_ds: dict[str, list[TrainItem]]) -> list[TrainItem]:
+        if not by_ds:
+            return []
+        keys = sorted(by_ds.keys())
+        lengths = sorted(len(v) for v in by_ds.values())
+        median_len = lengths[len(lengths) // 2]
+        max_len = lengths[-1]
+        target = max(1, min(max_len, max(32, median_len * 2)))
+        stream: list[TrainItem] = []
+        for idx in range(target):
+            for key in keys:
+                arr = by_ds[key]
+                stream.append(arr[idx % len(arr)])
+        return stream
+
+    auth_stream = _round_robin(auth_by_ds)
+    forged_stream = _round_robin(forged_by_ds)
+    if not auth_stream:
+        return forged_stream
+    if not forged_stream:
+        return auth_stream
+
+    # Strictly alternate authentic (0) and forged (1) so every batch is 50/50 balanced.
+    n_pairs = max(len(auth_stream), len(forged_stream))
     out: list[TrainItem] = []
-    for idx in range(target_per_dataset):
-        for key in keys:
-            items = non_empty[key]
-            out.append(items[idx % len(items)])
+    for idx in range(n_pairs):
+        out.append(auth_stream[idx % len(auth_stream)])
+        out.append(forged_stream[idx % len(forged_stream)])
     return out
 
 

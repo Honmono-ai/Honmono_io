@@ -729,3 +729,84 @@ def test_allowlist_skips_evaluation_and_miner_max_items_caps_memory(tmp_path: Pa
     assert len(ds1) == 4
     total_decoded = sum(int(batch[0].shape[0]) for batch in b1)
     assert total_decoded == 8
+
+
+def test_label_fixes_realtext_rtm_doc_protocol_and_class_balance(tmp_path: Path):
+    from honmono.dt.data import _interleave_balanced
+    from honmono.dt.datasets.hf_pull import _promote_doc_protocol
+    from honmono.dt.datasets.ic13 import TamperedIc13Loader
+    from honmono.dt.datasets.ostf import OstfLoader
+    from honmono.dt.datasets.realtext_v2 import RealTextV2Loader
+    from honmono.dt.datasets.rtm import RtmLoader
+    from honmono.dt.datasets.tsroie import TSroieLoader
+    from honmono.starter.common import TrainItem
+
+    # 1) RealText-V2 mismatched partXXX folders (image in part003 -> mask in part002!) + metadata.csv
+    rt_root = tmp_path / "realtext_v2"
+    _rgb(rt_root / "train" / "image" / "part003" / "GenText_Forensic_00003892.jpg", (30, 30, 30))
+    _mask(rt_root / "train" / "mask" / "part002" / "GenText_Forensic_00003892_mask.png", True)
+    _rgb(rt_root / "train" / "image" / "part005" / "GenText_Forensic_00005892.png", (230, 230, 230))
+    (rt_root / "metadata.csv").write_text(
+        "sample_id,language,language_code,type,image_file,mask_file,has_mask\n"
+        "GenText_Forensic_00003892,English,en,black,GenText_Forensic_00003892.jpg,GenText_Forensic_00003892_mask.png,True\n"
+        "GenText_Forensic_00005892,English,en,white,GenText_Forensic_00005892.png,,False\n",
+        encoding="utf-8",
+    )
+    rt_samples = {s.sample_id: s for s in RealTextV2Loader(rt_root).load(Split.TRAIN)}
+    assert rt_samples["GenText_Forensic_00003892"].label == 1
+    assert rt_samples["GenText_Forensic_00003892"].mask is not None
+    assert rt_samples["GenText_Forensic_00005892"].label == 0
+    assert rt_samples["GenText_Forensic_00005892"].mask is None
+
+    # 2) _promote_doc_protocol preserves BOTH train and test splits + RTM/OSTF/IC13/T-SROIE never
+    #    load mask PNGs as document images and treat all-zero masks as authentic (0).
+    extract = tmp_path / "extract"
+    bundle = tmp_path / "data" / "doc_protocol"
+    data_root = tmp_path / "data"
+    for prefix, stem_tr, stem_te in (
+        ("RealTextManipulation", "cpmv_1", "cpmv_2"),
+        ("OSTF", "srnet_1", "srnet_2"),
+        ("T-SROIE", "X5100_1", "X5100_2"),
+        ("Tampered-IC13", "ic_1", "ic_2"),
+    ):
+        _rgb(extract / "cutted_datasets_fakes" / f"{prefix}_train" / "images" / f"{stem_tr}.jpg")
+        _mask(extract / "cutted_datasets_fakes" / f"{prefix}_train" / "masks" / f"{stem_tr}.png", True)
+        # Include an all-zero mask crop -> MUST be labeled 0 (authentic), never 1!
+        _rgb(extract / "cutted_datasets_fakes" / f"{prefix}_train" / "images" / f"{stem_tr}_zero.jpg")
+        _mask(extract / "cutted_datasets_fakes" / f"{prefix}_train" / "masks" / f"{stem_tr}_zero.png", False)
+        _rgb(extract / "cutted_datasets_fakes" / f"{prefix}_test" / "images" / f"{stem_te}.jpg")
+        _mask(extract / "cutted_datasets_fakes" / f"{prefix}_test" / "masks" / f"{stem_te}.png", True)
+    bundle.mkdir(parents=True, exist_ok=True)
+    _promote_doc_protocol(extract, data_root, bundle)
+
+    for loader_cls, subdir, stem_tr, stem_te in (
+        (RtmLoader, "rtm", "cpmv_1", "cpmv_2"),
+        (OstfLoader, "ostf", "srnet_1", "srnet_2"),
+        (TSroieLoader, "t_sroie", "X5100_1", "X5100_2"),
+        (TamperedIc13Loader, "tampered_ic13", "ic_1", "ic_2"),
+    ):
+        tr = loader_cls(data_root / subdir).load(Split.TRAIN)
+        te = loader_cls(data_root / subdir).load(Split.TEST)
+        # Exact count = 2 train images (NOT 4 — masks must NEVER be loaded as images!)
+        assert len(tr) == 2, f"{subdir} train loaded wrong count: {[s.image for s in tr]}"
+        assert len(te) == 1, f"{subdir} test loaded wrong count: {[s.image for s in te]}"
+        tr_by_id = {s.sample_id: s for s in tr}
+        assert tr_by_id[stem_tr].label == 1 and tr_by_id[stem_tr].mask is not None
+        assert tr_by_id[f"{stem_tr}_zero"].label == 0 and tr_by_id[f"{stem_tr}_zero"].mask is None
+        assert te[0].sample_id == stem_te and te[0].label == 1
+
+    # 3) _interleave_balanced enforces exact 50/50 authentic/forged balance even when 4/5 corpora are forged-only.
+    groups = {
+        "aiforge_doc": [TrainItem(tmp_path / f"a{i}.png", 0) for i in range(4)]
+        + [TrainItem(tmp_path / f"f{i}.png", 1) for i in range(4)],
+        "t_sroie": [TrainItem(tmp_path / f"ts{i}.jpg", 1) for i in range(10)],
+        "rtm": [TrainItem(tmp_path / f"rtm{i}.jpg", 1) for i in range(10)],
+        "aiforge_doc_v2": [TrainItem(tmp_path / f"v2_{i}.png", 1) for i in range(10)],
+    }
+    balanced = _interleave_balanced(groups, seed=42)
+    labels = [it.label for it in balanced]
+    assert labels.count(0) == labels.count(1)
+    # Every 4-item batch is exactly 2 authentic + 2 forged!
+    for i in range(0, len(labels) - 3, 4):
+        chunk = labels[i : i + 4]
+        assert chunk.count(0) == 2 and chunk.count(1) == 2

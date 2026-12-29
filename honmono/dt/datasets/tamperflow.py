@@ -60,7 +60,11 @@ class TamperFlowLoader(DatasetLoader):
             img = root / rel
             if not img.is_file():
                 continue
-            is_auth = bool(entry.get("is_authentic", False))
+            raw_auth = entry.get("is_authentic", False)
+            if isinstance(raw_auth, str):
+                is_auth = raw_auth.strip().lower() in {"1", "true", "yes"}
+            else:
+                is_auth = bool(raw_auth)
             label = 0 if is_auth else 1
             tamper_types = entry.get("tamper_types") or []
             if isinstance(tamper_types, list) and tamper_types:

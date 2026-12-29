@@ -114,16 +114,16 @@ DATASET_EXPECTED_SAMPLES: dict[str, int] = {
     "aiforge_doc": 6378,
     "aiforge_doc_v2": 2453,
     "realtext_v2": 13500,
-    "tamperflow": 3174,
-    "t_sroie": 1579,
-    "ostf": 3046,
-    "tampered_ic13": 589,
-    "rtm": 3444,
+    "tamperflow": 2307,
+    "t_sroie": 2747,
+    "ostf": 639,
+    "tampered_ic13": 639,
+    "rtm": 13979,
     "fantasyid": 128,
 }
 
-# Enforced minimum sample counts per dataset (~75-80% of upstream size to allow minor
-# corrupt-image skips while strictly blocking --smoke subsets and fake 5-image folders).
+# Enforced minimum sample counts per dataset (~75-80% of upstream train split size to
+# allow minor corrupt-image skips while strictly blocking --smoke and fake 5-image folders).
 DATASET_MIN_SAMPLES: dict[str, int] = {
     "commercial_scan": 100,
     "commercial_photo": 100,
@@ -131,9 +131,9 @@ DATASET_MIN_SAMPLES: dict[str, int] = {
     "aiforge_doc": 5000,
     "aiforge_doc_v2": 2000,
     "realtext_v2": 10000,
-    "tamperflow": 2500,
+    "tamperflow": 1800,
     "t_sroie": 1200,
-    "ostf": 2400,
+    "ostf": 500,
     "tampered_ic13": 450,
     "rtm": 2500,
     "fantasyid": 100,

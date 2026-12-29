@@ -270,7 +270,10 @@ def _smoke_ready(corpus: HfCorpus, target: Path) -> bool:
 
 
 def _promote_doc_protocol(extract_dir: Path, data_root_path: Path, bundle_target: Path) -> None:
-    """Map zip contents into both ``doc_protocol/`` and per-loader aliases."""
+    """Map zip contents into both ``doc_protocol/`` and per-loader ``train/`` & ``test/`` dirs.
+
+    Preserves BOTH ``*_train`` and ``*_test`` splits cleanly (never overwriting one with the other).
+    """
     # Keep a copy of the raw extract tree under doc_protocol/
     for child in extract_dir.iterdir():
         dest = bundle_target / child.name
@@ -279,21 +282,36 @@ def _promote_doc_protocol(extract_dir: Path, data_root_path: Path, bundle_target
         else:
             shutil.copy2(child, dest)
 
-    # Also symlink/copy recognized datasets to top-level loader dirs.
-    candidates = [p for p in bundle_target.rglob("*") if p.is_dir()]
+    # Promote recognized dataset folders into <data_root>/<alias>/<train|test>/
+    candidates = sorted(p for p in bundle_target.rglob("*") if p.is_dir())
     for folder in candidates:
-        key = folder.name.lower().replace(" ", "").replace("_test", "").replace("-test", "")
-        key = key.replace("test", "")
+        raw_name = folder.name.lower().replace(" ", "")
+        # Skip inner asset directories like images/ or masks/
+        if raw_name in {"images", "masks", "mask", "jpegimages", "segmentationclass", "path_pkl"}:
+            continue
+        split_sub = ""
+        cleaned = raw_name
+        for suf, split_name in (
+            ("_train", "train"),
+            ("-train", "train"),
+            ("_test", "test"),
+            ("-test", "test"),
+        ):
+            if cleaned.endswith(suf):
+                split_sub = split_name
+                cleaned = cleaned[: -len(suf)]
+                break
         alias = None
         for prefix, mapped in DOC_PROTOCOL_ALIASES.items():
-            if key.startswith(prefix) or prefix in key:
+            if cleaned == prefix or cleaned.startswith(prefix) or prefix in cleaned:
                 alias = mapped
                 break
         if alias is None:
             continue
-        dest = data_root_path / alias
+        dest = data_root_path / alias / split_sub if split_sub else data_root_path / alias
         if dest.exists():
             shutil.rmtree(dest)
+        dest.parent.mkdir(parents=True, exist_ok=True)
         shutil.copytree(folder, dest)
 
 

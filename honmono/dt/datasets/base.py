@@ -60,6 +60,34 @@ def sibling_mask(image: Path, mask_dirs: Sequence[Path] | None = None) -> Path |
     return None
 
 
+def mask_is_all_zero(path: Path) -> bool:
+    """Return True if mask image is unreadable-empty or has all zero pixels (authentic crop)."""
+    try:
+        import numpy as np
+        from PIL import Image
+
+        with Image.open(path) as im:
+            arr = np.asarray(im.convert("L"))
+        return bool(arr.size == 0 or arr.max() == 0)
+    except Exception:  # noqa: BLE001
+        return False
+
+
+def is_mask_path(path: Path, *, root: Path | None = None) -> bool:
+    """True when ``path`` sits inside a mask directory or carries a mask filename suffix."""
+    stem_low = path.stem.lower()
+    name_low = path.name.lower()
+    if stem_low.endswith(("_mask", "_gt")) or name_low.endswith(".mask.png"):
+        return True
+    mask_folder_names = {"masks", "mask", "segmentationclass", "gt"}
+    rel_parts = (
+        path.relative_to(root).parts[:-1]
+        if (root is not None and root in path.parents)
+        else path.parts[:-1]
+    )
+    return any(part.lower() in mask_folder_names for part in rel_parts)
+
+
 def parse_split_file(path: Path) -> list[str]:
     if not path.is_file():
         return []
