@@ -122,9 +122,9 @@ def corpus_license(name: str) -> str:
     return entry[0] if entry is not None else "unknown"
 
 
-# Commercial-first default: do not auto-pull unpinned third-party HF mirrors or NC packs.
-# Mount official commercial/Zenodo corpora locally or opt into testnet packs with --allow-noncommercial.
-DEFAULT_PULL: tuple[str, ...] = ()
+# Default HF packs pulled by `honmono dt datasets-pull` when commercial_only is disabled.
+# Add `--include-large` to also pull RealText-V2 and TamperFlow.
+DEFAULT_PULL: tuple[str, ...] = ("doc_protocol", "aiforge_doc", "aiforge_doc_v2")
 
 # Map extracted Doc-Protocol folder name prefixes → our loader subdirs.
 DOC_PROTOCOL_ALIASES: dict[str, str] = {

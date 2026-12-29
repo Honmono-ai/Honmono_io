@@ -281,27 +281,29 @@ class FileStore:
         return path
 
     def get_prev_round_winner_sketches(
-        self, lane: str, round_index: int,
+        self, lane: str, round_index: int, *, lookback_rounds: int = 5,
     ) -> list[tuple[str, str, list[float]]]:
-        """Load winning sketches from ``round_index - 1`` to block cross-round replays."""
+        """Load winning sketches from the last ``lookback_rounds`` rounds to block replays."""
         if int(round_index) <= 0:
             return []
-        path = self.root / "round_winners" / lane / f"r{int(round_index) - 1}.json"
-        if not path.is_file():
-            return []
-        try:
-            data = json.loads(path.read_text(encoding="utf-8"))
-        except (ValueError, TypeError, json.JSONDecodeError):
-            return []
         out: list[tuple[str, str, list[float]]] = []
-        for e in data.get("entries") or []:
-            if not isinstance(e, dict):
+        start_r = max(0, int(round_index) - max(1, int(lookback_rounds)))
+        for prev_r in range(start_r, int(round_index)):
+            path = self.root / "round_winners" / lane / f"r{prev_r}.json"
+            if not path.is_file():
                 continue
-            hk = str(e.get("hotkey") or "")
-            dig = str(e.get("digest") or "")
-            proj = [float(x) for x in (e.get("projection") or [])]
-            if dig or proj:
-                out.append((hk, dig, proj))
+            try:
+                data = json.loads(path.read_text(encoding="utf-8"))
+            except (ValueError, TypeError, json.JSONDecodeError):
+                continue
+            for e in data.get("entries") or []:
+                if not isinstance(e, dict):
+                    continue
+                hk = str(e.get("hotkey") or "")
+                dig = str(e.get("digest") or "")
+                proj = [float(x) for x in (e.get("projection") or [])]
+                if dig or proj:
+                    out.append((hk, dig, proj))
         return out
 
     def put_committed_update(
@@ -621,6 +623,7 @@ class FileStore:
         global_digest: str,
         steps: int,
         digest: str,
+        effective_samples: int = 0,
     ) -> Path:
         from safetensors.torch import save_file
 
@@ -633,6 +636,7 @@ class FileStore:
             "global_digest": str(global_digest),
             "steps": int(steps),
             "digest": str(digest),
+            "effective_samples": int(effective_samples),
         }
         (dest / "work.json").write_text(json.dumps(payload, indent=2, sort_keys=True), encoding="utf-8")
         return dest
@@ -641,7 +645,13 @@ class FileStore:
         return self.root / "global" / lane / f"r{int(round_index)}"
 
     def _update_dir(self, lane: str, round_index: int, hotkey: str) -> Path:
-        return self.root / "updates" / lane / f"r{int(round_index)}" / hotkey
+        cleaned = re.sub(r"[^A-Za-z0-9._-]+", "_", (hotkey or "unknown").strip())
+        cleaned = cleaned.replace("..", "_").strip(".")[:96] or "unknown"
+        base = (self.root / "updates" / lane / f"r{int(round_index)}").resolve()
+        candidate = (base / cleaned).resolve()
+        if base not in candidate.parents and candidate != base:
+            raise ValueError(f"unsafe hotkey path: {hotkey!r}")
+        return self.root / "updates" / lane / f"r{int(round_index)}" / cleaned
 
     @staticmethod
     def _latest_round(base: Path) -> int | None:

@@ -3,24 +3,43 @@
 Honmono trains **one shared detector per lane** on **real document-forgery
 datasets pulled from Hugging Face** (not Google Drive).
 
-## Hugging Face sources & commercial licensing (D13)
+## Hugging Face sources & mandatory all-lane dataset training
 
-On mainnet (`HONMONO_NETUID=140`) — or whenever `HONMONO_DT_COMMERCIAL_ONLY=1` — Honmono **automatically excludes** non-commercial (`CC BY-NC` / `CC BY-NC-SA` / mixed academic) packs from both `load_mixed()` and `honmono dt datasets-pull` (pass `--allow-noncommercial` only for testnet/research). `honmono dt doctor` checks the actually mounted corpora under `licence_review`.
+`HONMONO_DT_COMMERCIAL_ONLY` defaults to **`0`** so **all lane corpora are active and considered**.
+
+> **Mandatory full-lane & anti-gaming rules (`HONMONO_DT_REQUIRE_ALL_LANE_DATASETS=1`):**
+> A miner MUST mount and train at full capacity on **every required full-size dataset for their chosen lane** (do **not** use `--smoke` for live mining):
+> - **Full dataset sizes enforced:** Every dataset must meet its verified minimum sample count (`commercial_* >= 100`, `aiforge_doc >= 5,000`, `aiforge_doc_v2 >= 2,000`, `realtext_v2 >= 10,000`, `tamperflow >= 2,500`, `t_sroie >= 1,200`, `ostf >= 2,400`, `tampered_ic13 >= 450`, `rtm >= 2,500`).
+> - **Pre-evaluation gate (0 evaluation, 0 reward):** Validators verify `manifest.json` (all required lane datasets, full `dataset_counts`, `train_steps >= 20`) AND delta capacity (`delta_norm >= 1e-4`, `>= 50%` of trainable model layers updated — blocking frozen-backbone / head-only gaming) **before** evaluating the model.
+> - **Ungameable holdout & PoC verification:** Validators score across **every dataset slice independently using Harmonic Mean** (any slice failing BCE, MCC, Balanced Accuracy, or False Alarm Rate zeros the score) and verify per-dataset assigned-vs-random Proof-of-Compute.
+
+| Lane | Required datasets (100% downloadable / generatable) | Total real samples | Optional local extra |
+|---|---|---:|---|
+| `scan` | `commercial_scan` (128+), `aiforge_doc` (6,378), `aiforge_doc_v2` (2,453), `t_sroie` (1,579), `rtm` (3,444), `tamperflow` (3,174) (**6**) | **~17,156+** | `fantasyid` (restricted Zenodo) |
+| `photo` | `commercial_photo` (128+), `tampered_ic13` (589), `rtm` (3,444), `realtext_v2` (13,500) (**4**) | **~17,661+** | `fantasyid` (restricted Zenodo) |
+| `digital` | `commercial_digital` (128+), `realtext_v2` (13,500), `rtm` (3,444), `ostf` (3,046), `aiforge_doc` (6,378) (**5**) | **~26,496+** | — |
 
 | Catalog key | Source | License | Commercial OK? | Lanes |
 |---|---|---|---|---|
-| `commercial_*` | `HONMONO_DATA_ROOT/commercial/{scan,photo,digital}` (or `HONMONO_DS_COMMERCIAL`) | Proprietary / CC0 (`scripts/generate_commercial_corpora.py` or licensed packs) | **Yes** | `scan`, `photo`, `digital` |
-| `fantasyid` | [`34data/FantasyID-real`](https://huggingface.co/datasets/34data/FantasyID-real) | FantasyID permissive (research & commercial) | **Yes** | `photo`, `scan` |
-| `aiforge_doc` | [`Scam-AI/AIForge-Doc-v1`](https://huggingface.co/datasets/Scam-AI/AIForge-Doc-v1) (gated) | `CC BY-NC-SA 4.0` | **No** (research/testnet only) | `scan`, `digital` |
-| `aiforge_doc_v2` | [`Scam-AI/AIForge-Doc-v2`](https://huggingface.co/datasets/Scam-AI/AIForge-Doc-v2) (gated) | `CC BY-NC-SA 4.0` | **No** (research/testnet only) | `scan` |
-| `realtext_v2` | [`vankey/RealText-V2`](https://huggingface.co/datasets/vankey/RealText-V2) | `CC BY-NC 4.0` | **No** (research/testnet only) | `digital` |
-| `tamperflow` | [`kriyam-ai/kriyam-tamperflow`](https://huggingface.co/datasets/kriyam-ai/kriyam-tamperflow) | `CC BY-NC 4.0` | **No** (research/testnet only) | `scan` |
-| `doc_protocol` | [`Jason37437/Doc-Protocol-Data`](https://huggingface.co/datasets/Jason37437/Doc-Protocol-Data) | `other` (T-SROIE, OSTF, TPIC-13, RTM) | **No** (research/testnet only) | `scan`, `photo`, `digital` |
+| `commercial_*` | `HONMONO_DATA_ROOT/commercial/{scan,photo,digital}` (`scripts/generate_commercial_corpora.py`) | Proprietary / CC0 | **Yes** | `scan`, `photo`, `digital` |
+| `doc_protocol` | [`Jason37437/Doc-Protocol-Data`](https://huggingface.co/datasets/Jason37437/Doc-Protocol-Data) (public HF) | Academic (`t_sroie`, `ostf`, `tampered_ic13`, `rtm`) | No | `scan`, `photo`, `digital` |
+| `aiforge_doc` | [`Scam-AI/AIForge-Doc-v1`](https://huggingface.co/datasets/Scam-AI/AIForge-Doc-v1) (gated=auto HF) | `CC BY-NC-SA 4.0` | No | `scan`, `digital` |
+| `aiforge_doc_v2` | [`Scam-AI/AIForge-Doc-v2`](https://huggingface.co/datasets/Scam-AI/AIForge-Doc-v2) (gated=auto HF) | `CC BY-NC-SA 4.0` | No | `scan` |
+| `realtext_v2` | [`vankey/RealText-V2`](https://huggingface.co/datasets/vankey/RealText-V2) (public HF) | `CC BY-NC 4.0` | No | `photo`, `digital` |
+| `tamperflow` | [`kriyam-ai/kriyam-tamperflow`](https://huggingface.co/datasets/kriyam-ai/kriyam-tamperflow) (public HF) | `CC BY-NC 4.0` | No | `scan` |
+| `fantasyid` | Official Idiap Zenodo record (restricted manual access; local mount optional) | Idiap FantasyID | **Yes** | `photo`, `scan` |
 
-To generate a commercially clean baseline for all three lanes (with pixel-accurate forgery masks):
+To prepare all required datasets for every lane:
 
 ```bash
+export HONMONO_DATA_ROOT=/data/honmono-corpora
+export HF_TOKEN=…   # required for auto-gated AIForge-Doc-v1 / v2 (click Accept on Hub)
+
+# 1. Generate local commercial baseline packs (scan, photo, digital)
 python scripts/generate_commercial_corpora.py --root "$HONMONO_DATA_ROOT" --per-class 64
+
+# 2. Pull all Hugging Face corpora (doc_protocol, aiforge_doc, aiforge_doc_v2, realtext_v2, tamperflow)
+honmono dt datasets-pull --include-large
 ```
 
 ## Pull + train

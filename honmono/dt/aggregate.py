@@ -167,6 +167,17 @@ def aggregate_updates(
         if any(not torch.isfinite(t.float()).all() for t in delta.values()):
             dropped.append(hotkey)
             continue
+        # Reject deltas that would poison BatchNorm running_var into <= 0.
+        bn_poison = False
+        for key, base in global_state.weights.items():
+            if key.endswith("running_var"):
+                cand_var = base.detach().cpu().float() + delta[key].detach().cpu().float()
+                if bool((cand_var <= 1e-6).any().item()):
+                    bn_poison = True
+                    break
+        if bn_poison:
+            dropped.append(hotkey)
+            continue
         weight = eff_score ** float(power)
         weighted.append((weight, delta, hotkey))
         used.append(hotkey)
@@ -221,12 +232,15 @@ def aggregate_updates(
         for key in agg:
             agg[key] = agg[key] + share * delta[key].detach().cpu().double()
 
-    next_weights = {
-        key: (global_state.weights[key].detach().cpu().double() + float(lr) * agg[key])
-        .float()
-        .contiguous()
-        for key in global_state.weights
-    }
+    next_weights: dict[str, torch.Tensor] = {}
+    for key in global_state.weights:
+        if _is_buffer_key(key):
+            next_weights[key] = global_state.weights[key].detach().cpu().clone().contiguous()
+            continue
+        merged = (global_state.weights[key].detach().cpu().double() + float(lr) * agg[key]).float()
+        if key.endswith("running_var"):
+            merged = merged.clamp(min=1e-6)
+        next_weights[key] = merged.contiguous()
     nxt = save_global(
         out,
         lane=global_state.lane,

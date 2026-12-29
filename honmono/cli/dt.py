@@ -343,11 +343,13 @@ def _status(args: argparse.Namespace) -> int:
 
 
 def _datasets(args: argparse.Namespace) -> int:
-    from honmono.dt.datasets import Split, load_mixed, status_report
+    from honmono.dt.datasets import Split, dataset_size_report, load_mixed, status_report
 
     report = status_report()
     if args.lane:
-        samples = load_mixed(lane=Lane.parse(args.lane), split=Split(args.split))
+        lane_obj = Lane.parse(args.lane)
+        split_obj = Split(args.split)
+        samples = load_mixed(lane=lane_obj, split=split_obj)
         report["lane"] = args.lane
         report["split"] = args.split
         report["sample_count"] = len(samples)
@@ -356,6 +358,7 @@ def _datasets(args: argparse.Namespace) -> int:
             report["by_dataset"][sample.dataset] = int(
                 report["by_dataset"].get(sample.dataset, 0)
             ) + 1
+        report["dataset_sizes"] = dataset_size_report(lane_obj, split=split_obj)
     emit(report)
     return 0
 

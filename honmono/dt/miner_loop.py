@@ -104,14 +104,24 @@ def _allow_synthetic_train() -> bool:
     return raw in {"1", "true", "yes", "on"}
 
 
-def _training_batches(lane: Lane, uid: int, round_index: int, *, window: int = 0):
-    from honmono.dt.data import training_batches_for_miner
+def _training_batches(
+    lane: Lane,
+    uid: int,
+    round_index: int,
+    *,
+    window: int = 0,
+    max_items: int | None = None,
+    item_offset: int = 0,
+):
+    from honmono.dt.data import training_batches_for_miner_with_meta
 
-    return training_batches_for_miner(
+    return training_batches_for_miner_with_meta(
         lane, uid=int(uid), round_index=int(round_index),
         batch_size=4, size=512, allow_synthetic=_allow_synthetic_train(),
         include_masks=True,
         window_index=int(window),
+        max_items=max_items,
+        item_offset=int(item_offset),
     )
 
 
@@ -174,16 +184,10 @@ def run_miner_window(
     global_state = synced.state
     round_index = int(global_state.round_index)
     widx = window_index(block, window_cfg)
-    if batches is not None:
-        train_batches = batches
-    else:
-        try:
-            train_batches = _training_batches(lane, int(uid), round_index, window=widx)
-        except FileNotFoundError:
-            return {"status": "error", "reason": "no_training_data", "round": round_index}
 
     start_weights = None
     prior_steps = 0
+    prior_effective_samples = 0
     if continue_training:
         work = store.load_miner_work(
             lane.value, hotkey, widx, global_digest=global_state.digest,
@@ -191,6 +195,50 @@ def run_miner_window(
         if work is not None:
             start_weights = work["weights"]
             prior_steps = int((work.get("meta") or {}).get("steps") or 0)
+            prior_effective_samples = int(
+                (work.get("meta") or {}).get("effective_samples") or 0
+            )
+
+    trained_datasets: tuple[str, ...] | None = None
+    dataset_counts: dict[str, int] | None = None
+    dataset_fingerprints: dict[str, str] | None = None
+    if batches is not None:
+        train_batches = batches
+    else:
+        from honmono.dt.data import MissingLaneDatasetsError
+
+        try:
+            # Decode only the exact balanced slice needed for this tick's steps to prevent OOM
+            # on full multi-dataset lanes while sweeping all datasets across continued ticks.
+            tick_max_items = max(16, int(steps) * 4)
+            train_batches, ds_used, ds_counts, ds_fps = _training_batches(
+                lane,
+                int(uid),
+                round_index,
+                window=widx,
+                max_items=tick_max_items,
+                item_offset=prior_effective_samples,
+            )
+            if ds_used:
+                trained_datasets = ds_used
+            if ds_counts:
+                dataset_counts = ds_counts
+            if ds_fps:
+                dataset_fingerprints = ds_fps
+        except MissingLaneDatasetsError as exc:
+            return {
+                "status": "error",
+                "reason": "missing_lane_datasets",
+                "missing_datasets": list(exc.missing),
+                "undersized_datasets": {
+                    k: {"loaded": v[0], "min_required": v[1]}
+                    for k, v in exc.undersized.items()
+                },
+                "error": str(exc),
+                "round": round_index,
+            }
+        except FileNotFoundError:
+            return {"status": "error", "reason": "no_training_data", "round": round_index}
 
     with tempfile.TemporaryDirectory(prefix="honmono-dt-miner-") as tmp:
         out = Path(tmp) / "update"
@@ -203,6 +251,11 @@ def run_miner_window(
             lr=lr,
             device=device,
             start_weights=start_weights,
+            datasets=trained_datasets,
+            dataset_counts=dataset_counts,
+            dataset_fingerprints=dataset_fingerprints,
+            prior_steps=prior_steps,
+            prior_effective_samples=prior_effective_samples,
         )
         from honmono.dt.constants import DT_MINER_HF_REPO
         from honmono.dt.update import compute_update_digest
@@ -233,6 +286,7 @@ def run_miner_window(
                 global_digest=global_state.digest,
                 steps=prior_steps + int(steps),
                 digest=content_digest,
+                effective_samples=int(update.manifest.effective_samples or 0),
             )
 
     hf_uri = ""
@@ -259,6 +313,10 @@ def run_miner_window(
         "digest": content_digest,
         "commitment": commitment,
         "update_kind": update.manifest.kind,
+        "datasets": list(update.manifest.datasets or ()),
+        "dataset_counts": dict(update.manifest.dataset_counts or {}),
+        "train_steps": update.manifest.train_steps,
+        "effective_samples": update.manifest.effective_samples,
         "hf_uri": hf_uri,
         "steps": prior_steps + int(steps),
         "continued": bool(continue_training and prior_steps),

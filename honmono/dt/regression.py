@@ -8,7 +8,7 @@ import torch
 import torch.nn.functional as F
 
 from honmono.dt.state import GlobalState
-from honmono.scoring.metrics import mcc
+from honmono.scoring.metrics import confusion, mcc
 
 
 def check_regression(parent_mcc: float, next_mcc: float, eps: float) -> bool:
@@ -28,12 +28,12 @@ def _as_uint8(inputs: torch.Tensor) -> torch.Tensor:
     return inputs.clamp(0, 255).to(torch.uint8)
 
 
-def holdout_mcc(
+def holdout_metrics(
     global_state: GlobalState,
     batches: Iterable[tuple[torch.Tensor, torch.Tensor]],
     device: str = "cpu",
-) -> float:
-    """MCC of the global detector on holdout batches (fake = positive class)."""
+) -> tuple[float, float | None]:
+    """Return ``(mcc, accuracy)`` of the global detector on holdout batches (fake = positive)."""
     net = global_state.load_module(device=device)
     net.eval()
     labels: list[int] = []
@@ -45,14 +45,27 @@ def holdout_mcc(
             logit, _mask = net(inputs)
             p = torch.sigmoid(logit.view(-1)).detach().cpu()
             if not torch.isfinite(p).all():
-                return float("nan")
+                return float("nan"), None
             for i in range(p.numel()):
                 probs.append(float(p[i].item()))
                 labels.append(int(y.view(-1)[i].item()))
     if not labels:
-        return 0.0
+        return 0.0, None
     value = float(mcc(labels, probs))
-    return value if value == value else float("nan")
+    tp, fp, tn, fn = confusion(labels, probs)
+    total = tp + fp + tn + fn
+    acc = (tp + tn) / total if total > 0 else None
+    return (value if value == value else float("nan")), (round(float(acc), 6) if acc is not None else None)
+
+
+def holdout_mcc(
+    global_state: GlobalState,
+    batches: Iterable[tuple[torch.Tensor, torch.Tensor]],
+    device: str = "cpu",
+) -> float:
+    """MCC of the global detector on holdout batches (fake = positive class)."""
+    value, _acc = holdout_metrics(global_state, batches, device=device)
+    return value
 
 
 def holdout_loss(

@@ -36,11 +36,17 @@ from honmono.dt.constants import (
     DT_CONSENSUS_FINALIZE_BLOCKS,
     DT_EVAL_SUBSAMPLE,
     DT_KEEP_ROUNDS,
+    DT_MAX_TOP2_LAYER_ENERGY,
     DT_MERGE_QUORUM,
+    DT_MIN_ACTIVE_PARAM_FRACTION,
+    DT_MIN_DELTA_NORM,
     DT_MIN_QUORUM_STAKE_FRACTION,
+    DT_MIN_TRAIN_STEPS,
     DT_PAID_TOP,
     DT_POWER,
     DT_REGRESSION_EPS,
+    DT_REPLAY_LOOKBACK_ROUNDS,
+    DT_REQUIRE_ALL_LANE_DATASETS,
     DT_REQUIRE_SYNC_SAMPLE,
     DT_SCORE_DECIMALS,
     DT_SYNC_SAMPLE_KEYS,
@@ -53,17 +59,20 @@ from honmono.dt.gauntlet import (
     gauntlet_payout,
     load_peers,
     poc_ratio,
+    poc_weight,
     power_normalize,
     save_peers,
     sync_score,
 )
-from honmono.dt.regression import check_regression, holdout_mcc
+from honmono.dt.regression import check_regression, holdout_metrics
 from honmono.dt.score import (
     ContributionScore,
     evaluate_parent,
+    evaluate_parent_slices,
     mean_bce_for_weights,
     score_update,
     score_update_loss_only,
+    score_update_per_dataset,
 )
 from honmono.dt.state import GlobalState, load_global
 from honmono.dt.store import FileStore
@@ -117,10 +126,11 @@ def _poc_for_update(
     device: str,
     uid_by_hotkey: dict[str, int] | None = None,
     allow_synthetic: bool = False,
-    parent_loss_cache: dict[tuple[int, str], float] | None = None,
+    parent_loss_cache: dict[tuple, float] | None = None,
+    require_all_datasets: bool = False,
 ) -> float:
-    """Loss-only PoC ratio on assigned vs random shard at eval resolution (V7)."""
-    from honmono.dt.data import poc_batches_for_uid
+    """Loss-only PoC check on assigned vs secret random shard (per-dataset when mounted)."""
+    from honmono.dt.data import poc_batches_by_dataset_for_uid, poc_batches_for_uid
 
     uid = _uid_for_hotkey(committing_hotkey, uid_by_hotkey)
     if uid < 0:
@@ -128,14 +138,44 @@ def _poc_for_update(
     # Offline tests have no metagraph map; do not penalize PoC without UIDs.
     if not uid_by_hotkey:
         return 1.0
+    cache = parent_loss_cache if parent_loss_cache is not None else {}
     try:
+        per_ds = poc_batches_by_dataset_for_uid(
+            global_state.lane,
+            uid=uid,
+            round_index=global_state.round_index,
+        )
+        if len(per_ds) >= 2:
+            passed = 0
+            for ds_name, (a_batches, r_batches) in sorted(per_ds.items()):
+                a_key = (uid, ds_name, "assigned")
+                r_key = (uid, ds_name, "random")
+                if a_key not in cache:
+                    cache[a_key] = mean_bce_for_weights(
+                        global_state, global_state.weights, a_batches, device=device,
+                    )
+                if r_key not in cache:
+                    cache[r_key] = mean_bce_for_weights(
+                        global_state, global_state.weights, r_batches, device=device,
+                    )
+                on_a = score_update_loss_only(
+                    global_state, update, a_batches, device=device, parent_loss=cache[a_key],
+                )
+                on_r = score_update_loss_only(
+                    global_state, update, r_batches, device=device, parent_loss=cache[r_key],
+                )
+                if poc_ratio(on_a, on_r) >= 0.5:
+                    passed += 1
+                elif require_all_datasets:
+                    return 0.0
+            return 1.0 if passed == len(per_ds) else 0.0
+
         assigned_batches, random_batches, _src = poc_batches_for_uid(
             global_state.lane,
             uid=uid,
             round_index=global_state.round_index,
             allow_synthetic=allow_synthetic,
         )
-        cache = parent_loss_cache if parent_loss_cache is not None else {}
         a_key = (uid, "assigned")
         r_key = (uid, "random")
         if a_key not in cache:
@@ -422,6 +462,138 @@ def _preview_shares(
     )
 
 
+def _missing_manifest_datasets(lane: Lane, update: WeightUpdate) -> list[str]:
+    """Return required datasets for ``lane`` missing from the miner's manifest."""
+    from honmono.dt.datasets.registry import required_datasets_for_lane
+
+    required = required_datasets_for_lane(lane)
+    if not required:
+        return []
+    declared = {
+        str(d).strip().lower()
+        for d in (update.manifest.datasets or ())
+        if str(d).strip()
+    }
+    return [name for name in required if name.lower() not in declared]
+
+
+def _undersized_manifest_datasets(lane: Lane, update: WeightUpdate) -> dict[str, tuple[int, int]]:
+    """Return required datasets whose manifest sample count is below enforced minimum."""
+    from honmono.dt.datasets.registry import min_samples_for_dataset, required_datasets_for_lane
+
+    required = required_datasets_for_lane(lane)
+    counts = {
+        str(k).strip().lower(): int(v)
+        for k, v in (update.manifest.dataset_counts or {}).items()
+        if str(k).strip()
+    }
+    bad: dict[str, tuple[int, int]] = {}
+    for name in required:
+        min_req = min_samples_for_dataset(name)
+        if min_req <= 1:
+            continue
+        got = counts.get(name.lower(), 0)
+        if got < min_req:
+            bad[name] = (got, min_req)
+    return bad
+
+
+def _check_update_capacity(
+    global_state: GlobalState,
+    update: WeightUpdate,
+) -> tuple[bool, str, dict[str, float | int]]:
+    """Pre-evaluation compute/capacity check on delta tensors & declared steps.
+
+    Catches zero/no-op updates, frozen-backbone head-only training, and
+    under-stepped low-capacity submissions BEFORE running any forward pass.
+    """
+    import math
+
+    try:
+        delta = update.as_delta(global_state)
+    except Exception as exc:  # noqa: BLE001
+        return False, f"invalid delta: {exc}", {}
+
+    sq_parts: list[float] = []
+    bn_sq_parts: list[float] = []
+    layer_energies: list[float] = []
+    trainable_tensors = 0
+    active_tensors = 0
+    for key in sorted(delta):
+        if key.endswith("num_batches_tracked"):
+            continue
+        tensor = delta[key].detach().cpu().float()
+        if not tensor.is_floating_point() or tensor.numel() == 0:
+            continue
+        norm_sq = float(tensor.double().pow(2).sum().item())
+        if key.endswith(("running_mean", "running_var")):
+            bn_sq_parts.append(norm_sq)
+            if key.endswith("running_var"):
+                cand_var = global_state.weights[key].detach().cpu().float() + tensor
+                if bool((cand_var <= 1e-6).any().item()):
+                    return False, f"unsafe BatchNorm running_var <= 1e-6 in {key}", {}
+            continue
+        trainable_tensors += 1
+        sq_parts.append(norm_sq)
+        layer_energies.append(norm_sq)
+        if (norm_sq ** 0.5) > 1e-7:
+            active_tensors += 1
+
+    total_energy = math.fsum(sq_parts)
+    total_norm = total_energy ** 0.5
+    bn_norm = math.fsum(bn_sq_parts) ** 0.5
+    active_frac = (
+        float(active_tensors) / float(trainable_tensors)
+        if trainable_tensors > 0
+        else 0.0
+    )
+    top2_share = (
+        math.fsum(sorted(layer_energies, reverse=True)[:2]) / total_energy
+        if (len(layer_energies) >= 4 and total_energy > 0.0)
+        else 0.0
+    )
+    meta: dict[str, float | int] = {
+        "delta_norm": round(total_norm, 6),
+        "bn_delta_norm": round(bn_norm, 6),
+        "active_param_fraction": round(active_frac, 4),
+        "top2_layer_energy": round(top2_share, 4),
+        "active_tensors": active_tensors,
+        "trainable_tensors": trainable_tensors,
+    }
+    if total_norm < float(DT_MIN_DELTA_NORM):
+        return (
+            False,
+            f"delta norm {total_norm:.2e} < min {DT_MIN_DELTA_NORM:.2e} (no-op / trivial update)",
+            meta,
+        )
+    if active_frac < float(DT_MIN_ACTIVE_PARAM_FRACTION):
+        return (
+            False,
+            (
+                f"only {active_tensors}/{trainable_tensors} ({active_frac:.0%}) trainable layers "
+                f"updated < min {DT_MIN_ACTIVE_PARAM_FRACTION:.0%} (frozen-backbone / low-capacity)"
+            ),
+            meta,
+        )
+    if len(layer_energies) >= 4 and top2_share > float(DT_MAX_TOP2_LAYER_ENERGY):
+        return (
+            False,
+            (
+                f"top-2 layers concentrate {top2_share:.0%} of update energy > max "
+                f"{DT_MAX_TOP2_LAYER_ENERGY:.0%} (frozen-backbone / head-only + noise gaming)"
+            ),
+            meta,
+        )
+    if update.manifest.train_steps is not None and int(update.manifest.train_steps) < int(DT_MIN_TRAIN_STEPS):
+        meta["train_steps"] = int(update.manifest.train_steps)
+        return (
+            False,
+            f"train_steps {int(update.manifest.train_steps)} < min {DT_MIN_TRAIN_STEPS}",
+            meta,
+        )
+    return True, "ok", meta
+
+
 def run_validator_window(
     *,
     store: FileStore,
@@ -452,6 +624,8 @@ def run_validator_window(
     preferred_digest: str | None = None,
     allow_synthetic_poc: bool | None = None,
     existing_globals: dict[str, tuple[int, str]] | None = None,
+    holdout_slices: dict[str, list[tuple]] | None = None,
+    require_all_datasets: bool | None = None,
 ) -> dict[str, Any]:
     """Aggregate only in score phase for the current window index."""
     del owner_hotkey  # reserved for dg2 signer identity on chain
@@ -554,6 +728,20 @@ def run_validator_window(
         )
 
     # --- Phase A: Collect & verify committed updates (runs ONCE per window) ---
+    # F11 + DoS protection: Resolve allowlist BEFORE downloading miner HF blobs or
+    # running model evaluation so unapproved hotkeys cannot waste validator bandwidth/CPU.
+    from honmono.dt.allowlist import resolve_allowlist
+
+    allowlist = resolve_allowlist()
+    allowlist_locked = allowlist.mode == "allow" and not allowlist.hotkeys
+    allow_blocked: list[str] = []
+    allow_blocked_seen: set[str] = set()
+
+    def _mark_allow_blocked(hk: str) -> None:
+        if hk not in allow_blocked_seen:
+            allow_blocked_seen.add(hk)
+            allow_blocked.append(hk)
+
     committed_entries: dict[str, Any] | None = None
     download_failed: list[str] = []
     digest_mismatch: list[str] = []
@@ -576,6 +764,12 @@ def run_validator_window(
                     continue
                 if dt_entry.window is not None and int(dt_entry.window) != int(widx):
                     continue
+                if (
+                    dt_entry.window is None
+                    and require_signed_receipts
+                    and not _flag(os.environ.get("HONMONO_DT_ALLOW_LEGACY_DT1", "0"))
+                ):
+                    continue
                 if uid_by_hotkey is not None and hk not in uids:
                     continue
                 latest[hk] = dt_entry
@@ -585,6 +779,9 @@ def run_validator_window(
                 parent_weights_path.stat().st_size if parent_weights_path.is_file() else None
             )
             for hk, dt_entry in latest.items():
+                if allowlist.active and not allowlist.permits(hk):
+                    _mark_allow_blocked(hk)
+                    continue
                 if dt_entry.repo:
                     try:
                         puller = hf if hf is not None else HfDtStore(store, repo=dt_entry.repo, token=None)
@@ -631,7 +828,14 @@ def run_validator_window(
     loaded_pairs: list[tuple[str, WeightUpdate]] = []
     malformed: list[str] = []
     malformed_registered: list[str] = []
+    unreg_blocked_pre: list[str] = []
     for commit_hk, path in paired_paths:
+        if uid_by_hotkey is not None and commit_hk not in uids:
+            unreg_blocked_pre.append(commit_hk)
+            continue
+        if allowlist.active and not allowlist.permits(commit_hk):
+            _mark_allow_blocked(commit_hk)
+            continue
         try:
             upd = load_update(path)
         except Exception:  # noqa: BLE001 — skip corrupt puts; do not slash untrusted names
@@ -669,14 +873,78 @@ def run_validator_window(
         if allow_synthetic_poc is not None
         else _flag(DT_ALLOW_SYNTHETIC_HOLDOUT)
     )
+    req_all_env = os.environ.get("HONMONO_DT_REQUIRE_ALL_LANE_DATASETS")
+    req_all_cfg = _flag(req_all_env) if (req_all_env and req_all_env.strip()) else _flag(DT_REQUIRE_ALL_LANE_DATASETS)
+    if require_all_datasets is not None:
+        enforce_all_datasets = bool(require_all_datasets)
+    elif holdout_slices and len(holdout_slices) >= 2:
+        enforce_all_datasets = req_all_cfg
+    elif require_signed_receipts and not poc_allow_synth:
+        enforce_all_datasets = req_all_cfg
+    else:
+        enforce_all_datasets = False
 
+    # Pre-evaluation anti-gaming gate: reject miners who did NOT train on all required
+    # full-size datasets OR submitted low-capacity / frozen-backbone / trivial deltas
+    # BEFORE running any model evaluation or PoC forward passes.
+    incomplete_datasets: list[str] = []
+    incomplete_missing: dict[str, list[str]] = {}
+    undersized_datasets: list[str] = []
+    undersized_detail: dict[str, dict[str, tuple[int, int]]] = {}
+    low_capacity_blocked: list[str] = []
+    low_capacity_reason: dict[str, str] = {}
+    if enforce_all_datasets:
+        eligible_pairs: list[tuple[str, WeightUpdate]] = []
+        for commit_hk, upd in loaded_pairs:
+            missing = _missing_manifest_datasets(lane, upd)
+            if missing:
+                incomplete_datasets.append(commit_hk)
+                incomplete_missing[commit_hk] = missing
+                log.info(
+                    "skipping evaluation for %s lane=%s: missing required datasets %s",
+                    commit_hk[:12],
+                    lane.value,
+                    missing,
+                )
+                continue
+            undersized = _undersized_manifest_datasets(lane, upd)
+            if undersized:
+                undersized_datasets.append(commit_hk)
+                undersized_detail[commit_hk] = undersized
+                log.info(
+                    "skipping evaluation for %s lane=%s: undersized datasets %s",
+                    commit_hk[:12],
+                    lane.value,
+                    undersized,
+                )
+                continue
+            cap_ok, cap_msg, _cap_meta = _check_update_capacity(global_state, upd)
+            if not cap_ok:
+                low_capacity_blocked.append(commit_hk)
+                low_capacity_reason[commit_hk] = cap_msg
+                log.info(
+                    "skipping evaluation for %s lane=%s: low capacity (%s)",
+                    commit_hk[:12],
+                    lane.value,
+                    cap_msg,
+                )
+                continue
+            eligible_pairs.append((commit_hk, upd))
+        loaded_pairs = eligible_pairs
+
+    use_slice_scoring = bool(holdout_slices and len(holdout_slices) >= 2)
     # V8: Evaluate parent θ ONCE per window and reuse across every miner update.
     parent_metrics = (
         evaluate_parent(global_state, holdout_batches, device=device)
-        if loaded_pairs
+        if (loaded_pairs and not use_slice_scoring)
         else None
     )
-    poc_parent_cache: dict[tuple[int, str], float] = {}
+    parent_slices = (
+        evaluate_parent_slices(global_state, holdout_slices, device=device)
+        if (loaded_pairs and use_slice_scoring and holdout_slices)
+        else None
+    )
+    poc_parent_cache: dict[tuple, float] = {}
 
     scores: list[ContributionScore] = []
     score_map: dict[str, float] = {}
@@ -688,14 +956,27 @@ def run_validator_window(
     for commit_hk, update in loaded_pairs:
         available_digests[commit_hk] = tensors_digest(update.tensors)
         try:
-            scored = score_update(
-                global_state,
-                update,
-                holdout_batches,
-                device=device,
-                parent_metrics=parent_metrics,
-                hotkey_override=commit_hk,
-            )
+            if use_slice_scoring and holdout_slices:
+                scored = score_update_per_dataset(
+                    global_state,
+                    update,
+                    holdout_slices,
+                    device=device,
+                    parent_slices=parent_slices,
+                    hotkey_override=commit_hk,
+                    require_all_slices=enforce_all_datasets,
+                    strict_quality=enforce_all_datasets,
+                )
+            else:
+                scored = score_update(
+                    global_state,
+                    update,
+                    holdout_batches,
+                    device=device,
+                    parent_metrics=parent_metrics,
+                    hotkey_override=commit_hk,
+                    strict_quality=enforce_all_datasets,
+                )
         except (ValueError, RuntimeError, KeyError, OSError):
             malformed.append(commit_hk)
             if (not uids) or commit_hk in uids:
@@ -703,9 +984,8 @@ def run_validator_window(
             continue
         scores.append(scored)
         scored_pairs.append((commit_hk, update))
-        score_map[commit_hk] = scored.score
         sync_scores[commit_hk] = _sync_for_update(global_state, update)
-        poc_scores[commit_hk] = _poc_for_update(
+        poc_val = _poc_for_update(
             global_state,
             update,
             committing_hotkey=commit_hk,
@@ -713,11 +993,25 @@ def run_validator_window(
             uid_by_hotkey=uids,
             allow_synthetic=poc_allow_synth,
             parent_loss_cache=poc_parent_cache,
+            require_all_datasets=enforce_all_datasets,
         )
+        poc_scores[commit_hk] = poc_val
+        # Fold PoC directly into score_map BEFORE consensus receipt & agreed_shares so
+        # multi-validator signed_shares_map NEVER pays miners who failed Proof-of-Compute.
+        if float(scored.score) > 0.0 and float(poc_val) < 0.5:
+            score_map[commit_hk] = (
+                0.0 if enforce_all_datasets else float(scored.score) * poc_weight(poc_val)
+            )
+        else:
+            score_map[commit_hk] = scored.score
 
     registered, unreg_blocked = filter_registered(
         list(score_map), None if uid_by_hotkey is None else uids,
     )
+    if unreg_blocked_pre:
+        for hk in unreg_blocked_pre:
+            if hk not in unreg_blocked:
+                unreg_blocked.append(hk)
     if unreg_blocked:
         keep_reg = set(registered)
         for hk in unreg_blocked:
@@ -727,16 +1021,13 @@ def run_validator_window(
         scores = [s for s in scores if s.hotkey in keep_reg]
         scored_pairs = [(hk, u) for hk, u in scored_pairs if hk in keep_reg]
 
-    # F11: Check allowlist BEFORE copy & coldkey filters so an unapproved outsider can
-    # NEVER knock out an approved miner by submitting a slightly higher-scoring near-copy.
-    from honmono.dt.allowlist import resolve_allowlist
-
-    allowlist = resolve_allowlist()
-    allowlist_locked = allowlist.mode == "allow" and not allowlist.hotkeys
-    score_map, allow_blocked = allowlist.filter_scores(score_map)
-    if allow_blocked:
-        allow_blocked_set = set(allow_blocked)
-        for hk in allow_blocked:
+    # F11 defense-in-depth: also filter any remaining disallowed keys before copy/coldkey.
+    score_map, allow_blocked_post = allowlist.filter_scores(score_map)
+    for hk in allow_blocked_post:
+        _mark_allow_blocked(hk)
+    if allow_blocked_post:
+        allow_blocked_set = set(allow_blocked_post)
+        for hk in allow_blocked_post:
             sync_scores.pop(hk, None)
             poc_scores.pop(hk, None)
         scores = [s for s in scores if s.hotkey not in allow_blocked_set]
@@ -755,7 +1046,9 @@ def run_validator_window(
         )
         for p_hk, p_dig, p_vec in prior_entries_raw
     ]
-    prev_winners_raw = store.get_prev_round_winner_sketches(lane.value, target_round)
+    prev_winners_raw = store.get_prev_round_winner_sketches(
+        lane.value, target_round, lookback_rounds=DT_REPLAY_LOOKBACK_ROUNDS,
+    )
     prev_winners = [
         (
             w_hk,
@@ -821,16 +1114,21 @@ def run_validator_window(
         + list(sybil_blocked)
         + list(malformed)
         + list(unreg_blocked)
+        + list(incomplete_datasets)
+        + list(undersized_datasets)
+        + list(low_capacity_blocked)
     )
     # F7: Every valid, admitted, on-time miner counts as delivered (even outside top 10).
     delivered_hotkeys = sorted(score_map.keys())
 
     # Preview shares without mutating peers_path yet (V6: peers saved ONCE when window finalizes).
+    # PoC was already folded into score_map above; pass neutral 1.0 here so we never double-penalize.
+    neutral_poc = {hk: 1.0 for hk in poc_scores}
     preview_shares = _preview_shares(
         peers_file,
         active_scores=score_map,
         sync_scores=sync_scores,
-        poc_scores=poc_scores,
+        poc_scores=neutral_poc,
         malformed_registered=malformed_registered,
         power=power,
         target_round=target_round,
@@ -839,7 +1137,7 @@ def run_validator_window(
     paid = {hk for hk, share in preview_shares.items() if float(share) > 0.0}
 
     gate = list(gate_batches) if gate_batches is not None else list(holdout_batches)
-    parent_mcc = holdout_mcc(global_state, gate, device=device)
+    parent_mcc, parent_accuracy = holdout_metrics(global_state, gate, device=device)
 
     scored_hotkeys = [hk for hk, _ in scored_pairs]
     scored_updates = [u for _, u in scored_pairs]
@@ -887,6 +1185,34 @@ def run_validator_window(
             "status": "blocked_coldkey",
             "reason": "another hotkey of same coldkey scored higher",
         }
+    for hk in incomplete_datasets:
+        miss = incomplete_missing.get(hk, [])
+        miner_outcomes[hk] = {
+            "status": "blocked_incomplete_datasets",
+            "missing_datasets": miss,
+            "reason": (
+                f"did not train on all required lane datasets ({', '.join(miss)}); "
+                "model not evaluated"
+            ),
+        }
+    for hk in undersized_datasets:
+        detail = undersized_detail.get(hk, {})
+        miner_outcomes[hk] = {
+            "status": "blocked_undersized_datasets",
+            "undersized_datasets": {
+                k: {"loaded": v[0], "min_required": v[1]} for k, v in detail.items()
+            },
+            "reason": (
+                "dataset sample counts below required full-dataset minimum "
+                f"({', '.join(f'{k}:{v[0]}<{v[1]}' for k, v in sorted(detail.items()))}); "
+                "model not evaluated"
+            ),
+        }
+    for hk in low_capacity_blocked:
+        miner_outcomes[hk] = {
+            "status": "blocked_low_capacity",
+            "reason": f"{low_capacity_reason.get(hk, 'insufficient training capacity')}; model not evaluated",
+        }
     for hk, sc in score_map.items():
         rounded_sc = round(float(sc), int(DT_SCORE_DECIMALS))
         if hk in paid:
@@ -896,10 +1222,15 @@ def run_validator_window(
                 "reason": "top-K positive contributor",
             }
         elif float(sc) <= 0.0:
+            failed_poc = float(poc_scores.get(hk, 1.0)) < 0.5
             miner_outcomes[hk] = {
-                "status": "non_positive_score",
+                "status": "failed_poc" if failed_poc else "non_positive_score",
                 "score": rounded_sc,
-                "reason": "did not improve holdout",
+                "reason": (
+                    "failed Proof-of-Compute (assigned vs random shard check)"
+                    if failed_poc
+                    else "did not improve holdout"
+                ),
             }
         else:
             miner_outcomes[hk] = {
@@ -927,7 +1258,7 @@ def run_validator_window(
                 round_scores=True,
             )
         candidate: GlobalState = result.next_global
-        next_mcc = holdout_mcc(candidate, gate, device=device)
+        next_mcc, next_accuracy = holdout_metrics(candidate, gate, device=device)
         ok_to_publish = (not skip_merge) and bool(result.used) and check_regression(
             parent_mcc, next_mcc, eps,
         )
@@ -939,6 +1270,8 @@ def run_validator_window(
             "parent_digest": global_state.digest,
             "parent_mcc": parent_mcc,
             "next_mcc": next_mcc,
+            "parent_accuracy": parent_accuracy,
+            "next_accuracy": next_accuracy,
             "paid_top": sorted(paid),
             "scores": [
                 {
@@ -965,6 +1298,9 @@ def run_validator_window(
             "copy_blocked": list(copy_blocked),
             "sybil_blocked": list(sybil_blocked),
             "malformed": list(malformed),
+            "incomplete_datasets": list(incomplete_datasets),
+            "undersized_datasets": list(undersized_datasets),
+            "low_capacity_blocked": list(low_capacity_blocked),
             "download_failed": list(download_failed),
             "digest_mismatch": list(digest_mismatch),
             "miner_outcomes": miner_outcomes,
@@ -1097,6 +1433,7 @@ def run_validator_window(
             "report": report,
             "n_updates": len(scored_updates),
             "allowlist_locked": allowlist_locked,
+            "enforce_all_datasets": enforce_all_datasets,
             "paid": sorted(paid),
         }
         store.put_window_pending(lane.value, widx, pending_payload)
@@ -1361,16 +1698,26 @@ def _continue_pending_consensus(
                     if repo_r and hk_r not in merged_repos:
                         merged_repos[hk_r] = repo_r
             if agreed_scores:
+                rec_enforce_all = bool(pending.get("enforce_all_datasets", False))
                 rec_loaded_hks: list[str] = []
                 rec_loaded_upds: list[WeightUpdate] = []
                 for hk in sorted(agreed_scores):
                     up_path = store._update_dir(lane.value, target_round, hk)  # noqa: SLF001
                     if up_path.is_dir():
                         try:
-                            rec_loaded_upds.append(load_update(up_path))
-                            rec_loaded_hks.append(hk)
+                            rec_upd = load_update(up_path)
                         except Exception:  # noqa: BLE001
                             continue
+                        if rec_enforce_all:
+                            if (
+                                _missing_manifest_datasets(lane, rec_upd)
+                                or _undersized_manifest_datasets(lane, rec_upd)
+                                or not _check_update_capacity(global_state, rec_upd)[0]
+                            ):
+                                agreed_scores.pop(hk, None)
+                                continue
+                        rec_loaded_upds.append(rec_upd)
+                        rec_loaded_hks.append(hk)
                 if rec_loaded_upds:
                     prior_raw = store.get_prior_round_sketches_by_hotkey(
                         lane.value, target_round, before_window=widx,
@@ -1379,7 +1726,9 @@ def _continue_pending_consensus(
                         (p_hk, p_dig, torch.tensor(p_vec, dtype=torch.float32) if p_vec else None)
                         for p_hk, p_dig, p_vec in prior_raw
                     ]
-                    prev_w_raw = store.get_prev_round_winner_sketches(lane.value, target_round)
+                    prev_w_raw = store.get_prev_round_winner_sketches(
+                        lane.value, target_round, lookback_rounds=DT_REPLAY_LOOKBACK_ROUNDS,
+                    )
                     prev_w_ent = [
                         (w_hk, w_dig, torch.tensor(w_vec, dtype=torch.float32) if w_vec else None)
                         for w_hk, w_dig, w_vec in prev_w_raw
@@ -1639,11 +1988,13 @@ def _continue_pending_consensus(
     # miners ranked 11+ are never punished as absent.
     eff_scores = reconciled_scores if reconciled_scores is not None else score_map
     delivered_all = set(pending.get("delivered_hotkeys") or ()) | set(score_map) | set(eff_scores)
+    # PoC was already folded into score_map/eff_scores before consensus; avoid double-penalizing.
+    neutral_poc_final = {hk: 1.0 for hk in poc_scores}
     _, local_shares = _apply_final_peers(
         peers_file,
         active_scores=eff_scores,
         sync_scores=sync_scores,
-        poc_scores=poc_scores,
+        poc_scores=neutral_poc_final,
         malformed_registered=malformed_registered,
         power=power,
         target_round=target_round,
@@ -1734,7 +2085,7 @@ def _continue_pending_consensus(
                     next_round = target_round
                     store.clear_pending_global(lane.value, int(pending["next_round"]))
                 else:
-                    re_mcc = holdout_mcc(re_res.next_global, gate, device=device)
+                    re_mcc, re_acc = holdout_metrics(re_res.next_global, gate, device=device)
                     if not check_regression(parent_mcc, re_mcc, eps):
                         rejected = True
                         report["published"] = False
@@ -1748,12 +2099,13 @@ def _continue_pending_consensus(
                         next_digest = re_res.next_global.digest
                         next_round = re_res.next_global.round_index
                         report["next_mcc"] = re_mcc
+                        report["next_accuracy"] = re_acc
                         used_final = list(re_res.used)
             elif already_remerged_exact and pub_src is not None:
                 # Re-verify regression on the Phase 2 agreed re-merge before publishing.
                 gate = list(gate_batches)
                 re_state = load_global(pub_src)
-                re_mcc = holdout_mcc(re_state, gate, device=device)
+                re_mcc, re_acc = holdout_metrics(re_state, gate, device=device)
                 if not check_regression(parent_mcc, re_mcc, eps):
                     rejected = True
                     report["published"] = False
@@ -1765,6 +2117,7 @@ def _continue_pending_consensus(
                     next_digest = re_state.digest
                     next_round = re_state.round_index
                     report["next_mcc"] = re_mcc
+                    report["next_accuracy"] = re_acc
 
             if not rejected and not remerge_complete:
                 # H2 defense-in-depth: never publish or pin an incomplete merge.
@@ -1955,6 +2308,10 @@ def _build_window_output(
         "quorum": quorum,
         "allowlist": report.get("allowlist"),
         "blocked": report.get("blocked") or [],
+        "incomplete_datasets": report.get("incomplete_datasets") or [],
+        "undersized_datasets": report.get("undersized_datasets") or [],
+        "low_capacity_blocked": report.get("low_capacity_blocked") or [],
+        "miner_outcomes": report.get("miner_outcomes") or {},
         "architecture": report.get("architecture"),
     }
     if push_telemetry:

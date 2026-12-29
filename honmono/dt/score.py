@@ -14,6 +14,9 @@ import torch.nn.functional as F
 
 from honmono.dt.constants import (
     DT_CLIP_NORM,
+    DT_MAX_BAL_ACC_DROP,
+    DT_MAX_FA_INCREASE,
+    DT_MIN_SCORE_GAIN,
     DT_SCORE_BETA,
     DT_SCORE_MASK_WEIGHT,
     DT_SCORE_MCC_WEIGHT,
@@ -35,6 +38,10 @@ class ContributionScore:
     fa_before: float = 0.0
     fa_after: float = 0.0
     loss_score: float = 0.0
+    bal_acc_before: float = 0.0
+    bal_acc_after: float = 0.0
+    dataset_coverage: float = 1.0
+    slice_scores: dict[str, float] | None = None
 
     @property
     def detection_score(self) -> float:
@@ -75,7 +82,17 @@ def _apply_delta(
     for key, base in weights.items():
         if key not in clipped:
             raise ValueError(f"delta missing key {key}")
-        out[key] = (base.float() + float(scale) * clipped[key].float()).contiguous()
+        # Never allow miner deltas to tamper with integer BN step counters.
+        if key.endswith("num_batches_tracked"):
+            out[key] = base.detach().cpu().clone().contiguous()
+            continue
+        stepped = (base.float() + float(scale) * clipped[key].float()).contiguous()
+        # Reject BatchNorm running_var poisoning at both full clipped-step and beta-step.
+        if key.endswith("running_var"):
+            full_var = base.float() + clipped[key].float()
+            if bool((full_var <= 1e-6).any().item()) or bool((stepped <= 1e-6).any().item()):
+                raise ValueError(f"unsafe BatchNorm running_var <= 1e-6 in {key}")
+        out[key] = stepped
     return out
 
 
@@ -168,6 +185,33 @@ class ModelMetrics:
     mask_loss: float | None
     mcc: float
     fa_rate: float
+    balanced_accuracy: float = 0.0
+
+
+def _balanced_accuracy(labels: list[int], probs: list[float], threshold: float = 0.5) -> float:
+    """0.5 * (TPR + TNR): immune to all-forged or all-authentic threshold gaming."""
+    tp = fp = tn = fn = 0
+    for y, p in zip(labels, probs):
+        pred = 1 if float(p) >= threshold else 0
+        if int(y) == 1:
+            if pred == 1:
+                tp += 1
+            else:
+                fn += 1
+        else:
+            if pred == 0:
+                tn += 1
+            else:
+                fp += 1
+    pos = tp + fn
+    neg = tn + fp
+    if pos == 0 and neg == 0:
+        return 0.0
+    if pos == 0:
+        return tn / neg
+    if neg == 0:
+        return tp / pos
+    return 0.5 * (tp / pos + tn / neg)
 
 
 def _prepare_batches(
@@ -226,13 +270,15 @@ def _eval_model(
     if labels_all:
         mcc_val = float(mcc(labels_all, probs_all))
         fa_val = float(false_alarm_rate(labels_all, probs_all))
+        bal_val = float(_balanced_accuracy(labels_all, probs_all))
     else:
-        mcc_val, fa_val = 0.0, 0.0
+        mcc_val, fa_val, bal_val = 0.0, 0.0, 0.0
     return ModelMetrics(
         bce_loss=mean_bce,
         mask_loss=mean_mask,
         mcc=mcc_val,
         fa_rate=fa_val,
+        balanced_accuracy=bal_val,
     )
 
 
@@ -308,11 +354,13 @@ def score_update(
     device: str = "cpu",
     parent_metrics: ModelMetrics | None = None,
     hotkey_override: str | None = None,
+    strict_quality: bool = False,
 ) -> ContributionScore:
     """Positive score means the update reduced holdout loss when stepped with ``beta``.
 
-    Also fills MCC / FA detection fields (defaults remain 0 if holdout empty of
-    both classes). Primary ``score`` is blended BCE + MCC + mask.
+    Also fills MCC / FA / Balanced-Accuracy detection fields. Primary ``score``
+    is blended BCE + MCC + mask, with optional strict false-alarm / balanced-accuracy
+    anti-gaming guards.
     """
     return score_update_rich(
         global_state,
@@ -322,6 +370,7 @@ def score_update(
         device=device,
         parent_metrics=parent_metrics,
         hotkey_override=hotkey_override,
+        strict_quality=strict_quality,
     )
 
 
@@ -334,8 +383,9 @@ def score_update_rich(
     device: str = "cpu",
     parent_metrics: ModelMetrics | None = None,
     hotkey_override: str | None = None,
+    strict_quality: bool = False,
 ) -> ContributionScore:
-    """Single-pass BCE LossScore + mask + MCC/FA before→after on the same holdout (V8)."""
+    """Single-pass BCE LossScore + mask + MCC/FA/BalAcc before→after on holdout (V8)."""
     if update.manifest.global_digest and update.manifest.global_digest != global_state.digest:
         raise ValueError(
             f"update global_digest {update.manifest.global_digest[:12]}… does not match "
@@ -359,8 +409,11 @@ def score_update_rich(
     after = after_metrics.bce_loss
     mcc_b, fa_b = parent_metrics.mcc, parent_metrics.fa_rate
     mcc_a, fa_a = after_metrics.mcc, after_metrics.fa_rate
+    bal_b, bal_a = parent_metrics.balanced_accuracy, after_metrics.balanced_accuracy
     loss_score = before - after
     mcc_delta = mcc_a - mcc_b
+    fa_delta = fa_a - fa_b
+    bal_delta = bal_a - bal_b
     mask_score = 0.0
     if parent_metrics.mask_loss is not None and after_metrics.mask_loss is not None:
         mask_score = float(parent_metrics.mask_loss) - float(after_metrics.mask_loss)
@@ -374,6 +427,15 @@ def score_update_rich(
     )
     if float(mcc_delta) < -1e-9 and float(loss_score) > 0.0:
         blended = min(blended, 0.0)
+    if strict_quality and blended > 0.0:
+        # Anti-gaming guards: prevent false-alarm spikes, balanced-accuracy drops,
+        # and negligible random noise fluctuations from winning rewards.
+        if float(fa_delta) > float(DT_MAX_FA_INCREASE):
+            blended = 0.0
+        elif float(bal_delta) < -float(DT_MAX_BAL_ACC_DROP):
+            blended = 0.0
+        elif float(blended) < float(DT_MIN_SCORE_GAIN):
+            blended = 0.0
     for name, value in (
         ("score", blended),
         ("loss_before", before),
@@ -395,4 +457,160 @@ def score_update_rich(
         fa_before=fa_b,
         fa_after=fa_a,
         loss_score=loss_score,
+        bal_acc_before=bal_b,
+        bal_acc_after=bal_a,
+    )
+
+
+def evaluate_parent_slices(
+    global_state: GlobalState,
+    holdout_slices: dict[str, Iterable[tuple]],
+    *,
+    device: str = "cpu",
+) -> dict[str, ModelMetrics]:
+    """Evaluate parent θ once per dataset slice and reuse across all miners."""
+    from honmono.dt.determinism import pin_determinism
+
+    pin_determinism()
+    net = _load_net(global_state, global_state.weights, device)
+    out: dict[str, ModelMetrics] = {}
+    for ds_name in sorted(holdout_slices):
+        batches = _prepare_batches(holdout_slices[ds_name], device)
+        out[ds_name] = _eval_model(net, batches)
+    return out
+
+
+def score_update_per_dataset(
+    global_state: GlobalState,
+    update: WeightUpdate,
+    holdout_slices: dict[str, Iterable[tuple]],
+    *,
+    beta: float = DT_SCORE_BETA,
+    device: str = "cpu",
+    parent_slices: dict[str, ModelMetrics] | None = None,
+    hotkey_override: str | None = None,
+    require_all_slices: bool = True,
+    strict_quality: bool = True,
+) -> ContributionScore:
+    """Score an update independently on every dataset slice using Harmonic Mean.
+
+    When ``require_all_slices`` is True, the miner MUST achieve a strictly
+    positive improvement (without FA spike or Balanced Accuracy regression) on
+    EVERY dataset slice in the lane; as soon as any slice fails, remaining
+    slices are skipped (short-circuit) and the miner's overall score is 0.0.
+    Harmonic Mean across slices ensures barely touching secondary datasets
+    while overfitting one dataset yields near-zero score.
+    """
+    if not holdout_slices:
+        raise ValueError("holdout_slices is empty")
+    if update.manifest.global_digest and update.manifest.global_digest != global_state.digest:
+        raise ValueError(
+            f"update global_digest {update.manifest.global_digest[:12]}… does not match "
+            f"checkpoint {global_state.digest[:12]}…"
+        )
+    from honmono.dt.determinism import pin_determinism
+
+    pin_determinism()
+    delta = update.as_delta(global_state)
+    slice_names = sorted(holdout_slices)
+    prepared = {name: _prepare_batches(holdout_slices[name], device) for name in slice_names}
+
+    parent_map = dict(parent_slices or {})
+    if any(name not in parent_map for name in slice_names):
+        parent_net = _load_net(global_state, global_state.weights, device)
+        for name in slice_names:
+            if name not in parent_map:
+                parent_map[name] = _eval_model(parent_net, prepared[name])
+
+    stepped = _apply_delta(global_state.weights, delta, beta)
+    stepped_net = _load_net(global_state, stepped, device)
+
+    slice_scores: dict[str, float] = {}
+    befores: list[float] = []
+    afters: list[float] = []
+    mcc_bs: list[float] = []
+    mcc_as: list[float] = []
+    fa_bs: list[float] = []
+    fa_as: list[float] = []
+    bal_bs: list[float] = []
+    bal_as: list[float] = []
+    loss_scores: list[float] = []
+    passed = 0
+    failed_any = False
+
+    for name in slice_names:
+        pm = parent_map[name]
+        am = _eval_model(stepped_net, prepared[name])
+        loss_score = float(pm.bce_loss) - float(am.bce_loss)
+        mcc_delta = float(am.mcc) - float(pm.mcc)
+        fa_delta = float(am.fa_rate) - float(pm.fa_rate)
+        bal_delta = float(am.balanced_accuracy) - float(pm.balanced_accuracy)
+        mask_score = 0.0
+        if pm.mask_loss is not None and am.mask_loss is not None:
+            mask_score = float(pm.mask_loss) - float(am.mask_loss)
+        blended = (
+            float(loss_score)
+            + float(DT_SCORE_MCC_WEIGHT) * float(mcc_delta)
+            + float(DT_SCORE_MASK_WEIGHT) * float(mask_score)
+        )
+        if float(mcc_delta) < -1e-9 and float(loss_score) > 0.0:
+            blended = min(blended, 0.0)
+        if strict_quality and blended > 0.0:
+            if float(fa_delta) > float(DT_MAX_FA_INCREASE):
+                blended = 0.0
+            elif float(bal_delta) < -float(DT_MAX_BAL_ACC_DROP):
+                blended = 0.0
+        for metric_name, value in (
+            ("score", blended),
+            ("loss_before", pm.bce_loss),
+            ("loss_after", am.bce_loss),
+        ):
+            if value != value or value in (float("inf"), float("-inf")):
+                raise ValueError(f"non-finite {metric_name} on slice {name}")
+        slice_scores[name] = blended
+        befores.append(float(pm.bce_loss))
+        afters.append(float(am.bce_loss))
+        mcc_bs.append(float(pm.mcc))
+        mcc_as.append(float(am.mcc))
+        fa_bs.append(float(pm.fa_rate))
+        fa_as.append(float(am.fa_rate))
+        bal_bs.append(float(pm.balanced_accuracy))
+        bal_as.append(float(am.balanced_accuracy))
+        loss_scores.append(float(loss_score))
+        if blended > 0.0 and loss_score > 0.0:
+            passed += 1
+        elif require_all_slices:
+            failed_any = True
+            break
+
+    n_eval = max(1, len(befores))
+    coverage = float(passed) / float(len(slice_names))
+    if require_all_slices and (failed_any or passed < len(slice_names)):
+        final_score = 0.0
+    elif passed == len(slice_names) and all(v > 0.0 for v in slice_scores.values()):
+        # Harmonic mean across all slices: penalizes lopsided single-dataset gaming harshly.
+        inv_sum = sum(1.0 / max(1e-12, float(v)) for v in slice_scores.values())
+        final_score = float(len(slice_names)) / inv_sum if inv_sum > 0.0 else 0.0
+        if strict_quality and final_score < float(DT_MIN_SCORE_GAIN):
+            final_score = 0.0
+    else:
+        mean_slice = sum(slice_scores.values()) / float(len(slice_names))
+        final_score = mean_slice * (coverage ** 2) if coverage < 1.0 else mean_slice
+
+    hk = str(hotkey_override) if hotkey_override else (update.manifest.hotkey or "unknown")
+    return ContributionScore(
+        hotkey=hk,
+        score=float(final_score),
+        loss_before=sum(befores) / n_eval,
+        loss_after=sum(afters) / n_eval,
+        mcc_before=sum(mcc_bs) / n_eval,
+        mcc_after=sum(mcc_as) / n_eval,
+        mcc_delta=(sum(mcc_as) - sum(mcc_bs)) / n_eval,
+        fa_before=sum(fa_bs) / n_eval,
+        fa_after=sum(fa_as) / n_eval,
+        loss_score=sum(loss_scores) / n_eval,
+        bal_acc_before=sum(bal_bs) / n_eval,
+        bal_acc_after=sum(bal_as) / n_eval,
+        dataset_coverage=coverage,
+        slice_scores=slice_scores,
     )

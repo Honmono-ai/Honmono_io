@@ -310,8 +310,49 @@ def run_dt_doctor(*, live: bool = False, miner: bool = False) -> dict[str, Any]:
             "licence_review",
             False,
             f"non-commercial corpora active without commercial_only: {names} (D13)",
-            hard=(netuid == MAINNET_NETUID),
+            hard=False,
         )
+    from honmono.core.lanes import Lane
+    from honmono.dt.datasets.registry import (
+        dataset_size_report,
+        missing_datasets_for_lane,
+        required_datasets_for_lane,
+    )
+
+    lane_missing = {
+        ln.value: missing_datasets_for_lane(ln)
+        for ln in Lane
+    }
+    complete_lanes = [ln for ln, miss in lane_missing.items() if not miss]
+    if complete_lanes:
+        detail = f"complete lanes={','.join(complete_lanes)}"
+        incomplete = {ln: miss for ln, miss in lane_missing.items() if miss}
+        if incomplete:
+            detail += " | incomplete=" + "; ".join(
+                f"{ln} missing {','.join(miss)}" for ln, miss in incomplete.items()
+            )
+        add("lane_dataset_coverage", True, detail, hard=False)
+        size_issues: list[str] = []
+        for ln_name in complete_lanes:
+            for ds_name, info in dataset_size_report(ln_name).items():
+                if info.get("required") and not info.get("ok"):
+                    size_issues.append(
+                        f"{ln_name}/{ds_name}: {info['loaded_samples']}<{info['min_samples']}"
+                    )
+        add(
+            "lane_dataset_sizes",
+            not size_issues,
+            "all mounted lane datasets meet full size minimums"
+            if not size_issues
+            else "undersized datasets (do not use --smoke): " + ", ".join(size_issues),
+            hard=False,
+        )
+    else:
+        req_summary = "; ".join(
+            f"{ln.value}({len(required_datasets_for_lane(ln))}): missing {','.join(lane_missing[ln.value])}"
+            for ln in Lane
+        )
+        add("lane_dataset_coverage", False, req_summary, hard=False)
 
     allow_detail = "skipped"
     allow_ok = True

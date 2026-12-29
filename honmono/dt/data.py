@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import os
 import random
 from collections.abc import Sequence
 
@@ -12,42 +13,274 @@ from honmono.core.lanes import Lane
 from honmono.starter.common import TrainItem
 
 
+class MissingLaneDatasetsError(FileNotFoundError):
+    """Raised when a lane is missing datasets or has undersized/truncated datasets."""
+
+    def __init__(
+        self,
+        lane: str,
+        missing: Sequence[str],
+        *,
+        undersized: dict[str, tuple[int, int]] | None = None,
+    ) -> None:
+        self.lane = str(lane)
+        self.missing = tuple(missing)
+        self.undersized: dict[str, tuple[int, int]] = dict(undersized or {})
+        parts: list[str] = []
+        if self.missing:
+            parts.append(f"missing={', '.join(self.missing)}")
+        if self.undersized:
+            detail = ", ".join(
+                f"{name} ({got}<{req})" for name, (got, req) in sorted(self.undersized.items())
+            )
+            parts.append(f"undersized={detail}")
+        super().__init__(
+            f"incomplete datasets for lane={self.lane}: {'; '.join(parts)}. "
+            "Mount the FULL datasets (do not use --smoke): run "
+            "`honmono dt datasets-pull --include-large` and "
+            "`python scripts/generate_commercial_corpora.py --root \"$HONMONO_DATA_ROOT\"`."
+        )
+
+
+def _require_all_lane_datasets_default() -> bool:
+    from honmono.dt.constants import DT_REQUIRE_ALL_LANE_DATASETS
+
+    raw = os.environ.get("HONMONO_DT_REQUIRE_ALL_LANE_DATASETS")
+    if raw is None or not raw.strip():
+        raw = DT_REQUIRE_ALL_LANE_DATASETS
+    return str(raw).strip().lower() in {"1", "true", "yes", "on"}
+
+
+def _shard_samples(
+    samples: Sequence,
+    *,
+    shard: int,
+    n_shards: int = 16,
+) -> list[TrainItem]:
+    owned: list[TrainItem] = []
+    for sample in samples:
+        digest = hashlib.sha256(f"{sample.dataset}:{sample.sample_id}".encode()).digest()
+        if int.from_bytes(digest[:8], "big") % int(n_shards) == int(shard):
+            owned.append(sample.to_train_item())
+    if not owned and samples:
+        ordered = [s.to_train_item() for s in samples]
+        owned = ordered[int(shard) :: int(n_shards)] or ordered
+    return owned
+
+
+def _interleave_balanced(
+    groups: dict[str, list[TrainItem]],
+    *,
+    seed: int = 0,
+) -> list[TrainItem]:
+    """Interleave items across all datasets so every dataset gets equal SGD coverage."""
+    non_empty = {k: list(v) for k, v in sorted(groups.items()) if v}
+    if not non_empty:
+        return []
+    if len(non_empty) == 1:
+        only = next(iter(non_empty.values()))
+        rng = random.Random(int(seed))
+        rng.shuffle(only)
+        return only
+    rng = random.Random(int(seed))
+    for items in non_empty.values():
+        rng.shuffle(items)
+    lengths = sorted(len(v) for v in non_empty.values())
+    median_len = lengths[len(lengths) // 2]
+    max_len = lengths[-1]
+    # Balance every dataset up to min(max_len, max(32, 2 * median_len)) so small
+    # corpora are never drowned out by huge corpora without exploding epoch size.
+    target_per_dataset = max(1, min(max_len, max(32, median_len * 2)))
+    keys = list(non_empty.keys())
+    out: list[TrainItem] = []
+    for idx in range(target_per_dataset):
+        for key in keys:
+            items = non_empty[key]
+            out.append(items[idx % len(items)])
+    return out
+
+
+def real_items_and_meta_for_lane(
+    lane: Lane,
+    *,
+    uid: int,
+    round_index: int,
+    split: str = "train",
+    require_all: bool | None = None,
+    check_sizes: bool = True,
+) -> tuple[dict[str, list[TrainItem]], dict[str, int], dict[str, str]]:
+    """Load sharded real items grouped by dataset plus full corpus counts & fingerprints.
+
+    When ``require_all`` is True, raises ``MissingLaneDatasetsError`` if ANY
+    required dataset for ``lane`` is missing or (when ``check_sizes`` is True)
+    has fewer samples than ``min_samples_for_dataset(name)``.
+    """
+    from honmono.dt.datasets import (
+        LANE_CORPORA,
+        Split,
+        dataset_fingerprint,
+        load_corpus,
+        min_samples_for_dataset,
+        prefer_real_data,
+        required_datasets_for_lane,
+    )
+    from honmono.dt.datasets.hf_catalog import corpus_commercial_ok
+    from honmono.dt.datasets.registry import commercial_only_enabled
+
+    lane_obj = Lane.parse(lane)
+    try:
+        split_enum = Split(split)
+    except ValueError:
+        split_enum = Split.TRAIN
+
+    strict_comm = commercial_only_enabled()
+    lane_names = list(LANE_CORPORA.get(lane_obj, ()))
+    if strict_comm:
+        lane_names = [n for n in lane_names if corpus_commercial_ok(n)]
+    required = list(required_datasets_for_lane(lane_obj, commercial_only=strict_comm))
+
+    shard = assign_shard(uid, round_index)
+    groups: dict[str, list[TrainItem]] = {}
+    counts: dict[str, int] = {}
+    fingerprints: dict[str, str] = {}
+    for name in lane_names:
+        samples = load_corpus(name, split_enum)
+        if not samples:
+            continue
+        counts[name] = len(samples)
+        fingerprints[name] = dataset_fingerprint(samples)
+        sharded = _shard_samples(samples, shard=shard, n_shards=16)
+        if sharded:
+            groups[name] = sharded
+
+    enforce_all = _require_all_lane_datasets_default() if require_all is None else bool(require_all)
+    if enforce_all:
+        missing = [name for name in required if name not in groups]
+        undersized: dict[str, tuple[int, int]] = {}
+        if check_sizes:
+            for name in required:
+                if name in counts:
+                    min_req = min_samples_for_dataset(name)
+                    if counts[name] < min_req:
+                        undersized[name] = (counts[name], min_req)
+        if missing or undersized:
+            raise MissingLaneDatasetsError(lane_obj.value, missing, undersized=undersized)
+
+    if not groups and prefer_real_data():
+        raise FileNotFoundError(
+            "HONMONO_DT_REQUIRE_REAL_DATA set (or corpora mounted) but no samples "
+            f"for lane={lane_obj.value}. Set HONMONO_DATA_ROOT or "
+            "HONMONO_DS_* paths."
+        )
+    return groups, counts, fingerprints
+
+
+def real_items_by_dataset_for_lane(
+    lane: Lane,
+    *,
+    uid: int,
+    round_index: int,
+    split: str = "train",
+    require_all: bool | None = None,
+) -> dict[str, list[TrainItem]]:
+    """Load sharded real items grouped by dataset for ``lane``."""
+    groups, _counts, _fps = real_items_and_meta_for_lane(
+        lane,
+        uid=uid,
+        round_index=round_index,
+        split=split,
+        require_all=require_all,
+    )
+    return groups
+
+
 def real_items_for_lane(
     lane: Lane,
     *,
     uid: int,
     round_index: int,
     split: str = "train",
+    require_all: bool = False,
 ) -> list[TrainItem]:
-    """Load mixed real corpora for ``lane``, then take this miner's shard."""
-    from honmono.dt.datasets import Split, load_mixed, prefer_real_data
-
-    try:
-        split_enum = Split(split)
-    except ValueError:
-        split_enum = Split.TRAIN
-    samples = load_mixed(lane=Lane.parse(lane), split=split_enum)
-    if not samples:
-        if prefer_real_data():
-            raise FileNotFoundError(
-                "HONMONO_DT_REQUIRE_REAL_DATA set (or corpora mounted) but no samples "
-                f"for lane={Lane.parse(lane).value}. Set HONMONO_DATA_ROOT or "
-                "HONMONO_DS_* paths."
-            )
+    """Load balanced mixed real corpora for ``lane``, then take this miner's shard."""
+    groups = real_items_by_dataset_for_lane(
+        lane,
+        uid=uid,
+        round_index=round_index,
+        split=split,
+        require_all=require_all,
+    )
+    if not groups:
         return []
-    shard = assign_shard(uid, round_index)
-    n_shards = 16
-    # Stable shard by sample id hash
-    owned: list[TrainItem] = []
-    for sample in samples:
-        digest = hashlib.sha256(f"{sample.dataset}:{sample.sample_id}".encode()).digest()
-        if int.from_bytes(digest[:8], "big") % n_shards == shard:
-            owned.append(sample.to_train_item())
-    # If shard empty (tiny corpus), give everyone a round-robin slice.
-    if not owned:
-        ordered = [s.to_train_item() for s in samples]
-        owned = ordered[shard::n_shards] or ordered
-    return owned
+    return _interleave_balanced(groups, seed=int(uid) + int(round_index) * 31)
+
+
+def training_batches_for_miner_with_meta(
+    lane: Lane,
+    *,
+    uid: int,
+    round_index: int,
+    batch_size: int = 4,
+    size: int = 512,
+    allow_synthetic: bool = True,
+    include_masks: bool = True,
+    window_index: int = 0,
+    require_all: bool | None = None,
+    max_items: int | None = None,
+    item_offset: int = 0,
+) -> tuple[list[tuple], tuple[str, ...], dict[str, int], dict[str, str]]:
+    """Return ``(batches, datasets_used, dataset_counts, dataset_fingerprints)``.
+
+    When ``max_items`` is set, rotates by ``item_offset`` through the balanced
+    interleaved per-dataset list and decodes ONLY ``max_items`` images per tick
+    so multi-dataset lanes stay fast and OOM-free while sweeping every dataset
+    equally across put ticks.
+    """
+    from honmono.dt.datasets import prefer_real_data
+
+    enforce_all = (
+        (not allow_synthetic) and _require_all_lane_datasets_default()
+        if require_all is None
+        else bool(require_all)
+    )
+    groups, counts, fingerprints = real_items_and_meta_for_lane(
+        lane,
+        uid=uid,
+        round_index=round_index,
+        require_all=enforce_all,
+    )
+    if groups:
+        seed = int(uid) + int(round_index) * 17 + int(window_index) * 1_009
+        items = _interleave_balanced(groups, seed=seed)
+        if max_items is not None and int(max_items) > 0 and len(items) > int(max_items):
+            n_total = len(items)
+            take = max(len(groups), int(max_items))
+            start = int(item_offset) % n_total
+            items = [items[(start + i) % n_total] for i in range(min(take, n_total))]
+        batches = batches_from_items(
+            items,
+            batch_size=batch_size,
+            size=size,
+            seed=seed,
+            include_masks=include_masks,
+            shuffle=False,
+        )
+        if batches:
+            return batches, tuple(sorted(groups.keys())), counts, fingerprints
+    if prefer_real_data() or not allow_synthetic:
+        raise FileNotFoundError("no real training batches available")
+    return (
+        synthetic_task_batches(
+            lane,
+            n=4,
+            batch=batch_size,
+            size=min(size, 64),
+            seed=int(uid) + int(round_index) + int(window_index) * 31,
+        ),
+        (),
+        {},
+        {},
+    )
 
 
 def training_batches_for_miner(
@@ -60,30 +293,21 @@ def training_batches_for_miner(
     allow_synthetic: bool = True,
     include_masks: bool = True,
     window_index: int = 0,
+    require_all: bool | None = None,
 ) -> list[tuple]:
     """Prefer real mixed corpora; optional synthetic fallback for CI."""
-    from honmono.dt.datasets import prefer_real_data
-
-    items = real_items_for_lane(lane, uid=uid, round_index=round_index)
-    if items:
-        batches = batches_from_items(
-            items,
-            batch_size=batch_size,
-            size=size,
-            seed=int(uid) + int(round_index) * 17 + int(window_index) * 1_009,
-            include_masks=include_masks,
-        )
-        if batches:
-            return batches
-    if prefer_real_data() or not allow_synthetic:
-        raise FileNotFoundError("no real training batches available")
-    return synthetic_task_batches(
+    batches, _datasets, _counts, _fps = training_batches_for_miner_with_meta(
         lane,
-        n=4,
-        batch=batch_size,
-        size=min(size, 64),
-        seed=int(uid) + int(round_index) + int(window_index) * 31,
+        uid=uid,
+        round_index=round_index,
+        batch_size=batch_size,
+        size=size,
+        allow_synthetic=allow_synthetic,
+        include_masks=include_masks,
+        window_index=window_index,
+        require_all=require_all,
     )
+    return batches
 
 
 def assign_shard(uid: int, round_index: int, n_shards: int = 16) -> int:
@@ -143,6 +367,58 @@ def items_for_shard(
         ordered = [s.to_train_item() for s in samples]
         owned = ordered[int(shard) :: int(n_shards)] or ordered
     return owned
+
+
+def poc_batches_by_dataset_for_uid(
+    lane: Lane,
+    *,
+    uid: int,
+    round_index: int,
+    batch_size: int = 4,
+    size: int | None = None,
+    n_batches_per_dataset: int | None = None,
+) -> dict[str, tuple[list[tuple[torch.Tensor, torch.Tensor]], list[tuple[torch.Tensor, torch.Tensor]]]]:
+    """Return ``{dataset: (assigned_batches, random_batches)}`` per mounted lane dataset.
+
+    Prevents a single huge corpus from dominating PoC and hiding skipped datasets.
+    """
+    from honmono.dt.constants import DT_HOLDOUT_SECRET, DT_POC_BATCHES, DT_POC_SIZE
+    from honmono.dt.datasets import LANE_CORPORA, Split, load_corpus
+    from honmono.dt.datasets.hf_catalog import corpus_commercial_ok
+    from honmono.dt.datasets.registry import commercial_only_enabled
+
+    lane_obj = Lane.parse(lane)
+    eff_size = int(DT_POC_SIZE if size is None else size)
+    eff_batches = max(1, int(max(1, DT_POC_BATCHES // 2) if n_batches_per_dataset is None else n_batches_per_dataset))
+    assigned_id, random_id = poc_shards(uid, round_index, secret=DT_HOLDOUT_SECRET)
+
+    strict_comm = commercial_only_enabled()
+    names = list(LANE_CORPORA.get(lane_obj, ()))
+    if strict_comm:
+        names = [n for n in names if corpus_commercial_ok(n)]
+
+    out: dict[str, tuple[list[tuple[torch.Tensor, torch.Tensor]], list[tuple[torch.Tensor, torch.Tensor]]]] = {}
+    for name in names:
+        samples = load_corpus(name, Split.TRAIN)
+        if not samples:
+            continue
+        a_items = _shard_samples(samples, shard=assigned_id, n_shards=16)
+        r_items = _shard_samples(samples, shard=random_id, n_shards=16)
+        a_batches = batches_from_items(
+            a_items,
+            batch_size=batch_size,
+            size=eff_size,
+            seed=assigned_id * 10_007 + int(round_index),
+        )[:eff_batches]
+        r_batches = batches_from_items(
+            r_items,
+            batch_size=batch_size,
+            size=eff_size,
+            seed=random_id * 10_007 + int(round_index) + 1,
+        )[:eff_batches]
+        if a_batches and r_batches:
+            out[name] = (a_batches, r_batches)
+    return out
 
 
 def poc_batches_for_uid(
@@ -291,6 +567,7 @@ def batches_from_items(
     size: int = 64,
     seed: int = 0,
     include_masks: bool = False,
+    shuffle: bool = True,
 ) -> list[tuple]:
     """Load images via PIL/torch into ``(pixels uint8 NCHW, labels float)`` batches.
 
@@ -301,9 +578,10 @@ def batches_from_items(
     """
     if batch_size < 1:
         raise ValueError("batch_size must be >= 1")
-    rng = random.Random(int(seed))
     ordered = list(items)
-    rng.shuffle(ordered)
+    if shuffle:
+        rng = random.Random(int(seed))
+        rng.shuffle(ordered)
 
     tensors: list[torch.Tensor] = []
     labels: list[float] = []

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import os
 from collections.abc import Sequence
 from pathlib import Path
@@ -21,6 +22,7 @@ from honmono.dt.datasets.ic13 import TamperedIc13Loader
 from honmono.dt.datasets.ostf import OstfLoader
 from honmono.dt.datasets.realtext_v2 import RealTextV2Loader
 from honmono.dt.datasets.rtm import RtmLoader
+from honmono.dt.datasets.tamperflow import TamperFlowLoader
 from honmono.dt.datasets.tsroie import TSroieLoader
 from honmono.dt.datasets.types import Domain, ForgerySample, Split
 
@@ -37,18 +39,60 @@ _CORPUS_ENV: dict[str, tuple[str, type[DatasetLoader] | None, str]] = {
     "aiforge_doc": ("HONMONO_DS_AIFORGE", AiForgeLoader, "aiforge_doc"),
     "aiforge_doc_v2": ("HONMONO_DS_AIFORGE_V2", AiForgeLoader, "aiforge_doc_v2"),
     "realtext_v2": ("HONMONO_DS_REALTEXT_V2", RealTextV2Loader, "realtext_v2"),
+    "tamperflow": ("HONMONO_DS_TAMPERFLOW", TamperFlowLoader, "tamperflow"),
 }
 
-# Commercially cleared packs come first in every lane (D13).
+# All supported corpora per lane (commercially cleared first, then HF packs).
 LANE_CORPORA: dict[Lane, tuple[str, ...]] = {
     Lane.SCAN: (
-        "commercial_scan", "fantasyid", "aiforge_doc", "aiforge_doc_v2", "t_sroie", "rtm",
+        "commercial_scan",
+        "fantasyid",
+        "aiforge_doc",
+        "aiforge_doc_v2",
+        "t_sroie",
+        "rtm",
+        "tamperflow",
     ),
     Lane.PHOTO: (
-        "commercial_photo", "fantasyid", "tampered_ic13", "rtm", "realtext_v2",
+        "commercial_photo",
+        "fantasyid",
+        "tampered_ic13",
+        "rtm",
+        "realtext_v2",
     ),
     Lane.DIGITAL: (
-        "commercial_digital", "realtext_v2", "rtm", "ostf", "aiforge_doc",
+        "commercial_digital",
+        "realtext_v2",
+        "rtm",
+        "ostf",
+        "aiforge_doc",
+    ),
+}
+
+# Required self-service datasets per lane (all downloadable via HF or generated locally).
+# Note: ``fantasyid`` is restricted on Zenodo (manual researcher approval), so it is loaded
+# whenever mounted locally and only required if HONMONO_DT_REQUIRE_FANTASYID=1.
+REQUIRED_LANE_CORPORA: dict[Lane, tuple[str, ...]] = {
+    Lane.SCAN: (
+        "commercial_scan",
+        "aiforge_doc",
+        "aiforge_doc_v2",
+        "t_sroie",
+        "rtm",
+        "tamperflow",
+    ),
+    Lane.PHOTO: (
+        "commercial_photo",
+        "tampered_ic13",
+        "rtm",
+        "realtext_v2",
+    ),
+    Lane.DIGITAL: (
+        "commercial_digital",
+        "realtext_v2",
+        "rtm",
+        "ostf",
+        "aiforge_doc",
     ),
 }
 
@@ -62,19 +106,147 @@ DOMAIN_LANE: dict[Domain, Lane] = {
 }
 
 
+# Exact upstream train-split reference sizes (verified from HF/Doc-Protocol manifests).
+DATASET_EXPECTED_SAMPLES: dict[str, int] = {
+    "commercial_scan": 128,
+    "commercial_photo": 128,
+    "commercial_digital": 128,
+    "aiforge_doc": 6378,
+    "aiforge_doc_v2": 2453,
+    "realtext_v2": 13500,
+    "tamperflow": 3174,
+    "t_sroie": 1579,
+    "ostf": 3046,
+    "tampered_ic13": 589,
+    "rtm": 3444,
+    "fantasyid": 128,
+}
+
+# Enforced minimum sample counts per dataset (~75-80% of upstream size to allow minor
+# corrupt-image skips while strictly blocking --smoke subsets and fake 5-image folders).
+DATASET_MIN_SAMPLES: dict[str, int] = {
+    "commercial_scan": 100,
+    "commercial_photo": 100,
+    "commercial_digital": 100,
+    "aiforge_doc": 5000,
+    "aiforge_doc_v2": 2000,
+    "realtext_v2": 10000,
+    "tamperflow": 2500,
+    "t_sroie": 1200,
+    "ostf": 2400,
+    "tampered_ic13": 450,
+    "rtm": 2500,
+    "fantasyid": 100,
+}
+
+
+def allow_small_datasets_enabled() -> bool:
+    """True only in CI/dev fixtures via ``HONMONO_DT_ALLOW_SMALL_DATASETS=1``."""
+    return os.environ.get("HONMONO_DT_ALLOW_SMALL_DATASETS", "").strip().lower() in {
+        "1", "true", "yes", "on",
+    }
+
+
+def min_samples_for_dataset(name: str) -> int:
+    """Return the enforced minimum sample count for corpus ``name``."""
+    if allow_small_datasets_enabled():
+        return 1
+    return int(DATASET_MIN_SAMPLES.get(str(name).strip().lower(), 1))
+
+
+def dataset_fingerprint(samples: Sequence[ForgerySample]) -> str:
+    """Deterministic SHA-256 fingerprint over sorted unique sample IDs + labels."""
+    h = hashlib.sha256()
+    seen: set[str] = set()
+    for s in sorted(samples, key=lambda x: (x.sample_id, int(x.label), str(x.image.name))):
+        key = f"{s.sample_id}:{int(s.label)}:{s.image.name}"
+        if key in seen:
+            continue
+        seen.add(key)
+        h.update(key.encode("utf-8"))
+        h.update(b"\n")
+    return h.hexdigest()[:16]
+
+
+def dataset_size_report(
+    lane: Lane | str,
+    *,
+    split: Split = Split.TRAIN,
+    commercial_only: bool | None = None,
+) -> dict[str, dict[str, object]]:
+    """Inspect loaded sample counts vs required minimums for every dataset in ``lane``."""
+    lane_obj = Lane.parse(lane)
+    strict = commercial_only_enabled() if commercial_only is None else bool(commercial_only)
+    required = set(required_datasets_for_lane(lane_obj, commercial_only=strict))
+    names = list(LANE_CORPORA.get(lane_obj, ()))
+    if strict:
+        names = [n for n in names if corpus_commercial_ok(n)]
+    out: dict[str, dict[str, object]] = {}
+    for name in names:
+        samples = load_corpus(name, split)
+        count = len(samples)
+        min_req = min_samples_for_dataset(name)
+        n_auth = sum(1 for s in samples if int(s.label) == 0)
+        n_forged = sum(1 for s in samples if int(s.label) == 1)
+        out[name] = {
+            "required": name in required,
+            "loaded_samples": count,
+            "min_samples": min_req,
+            "expected_samples": int(DATASET_EXPECTED_SAMPLES.get(name, min_req)),
+            "authentic": n_auth,
+            "forged": n_forged,
+            "ok": count >= min_req,
+            "fingerprint": dataset_fingerprint(samples) if count else "",
+        }
+    return out
+
+
 def commercial_only_enabled() -> bool:
-    """True when non-commercial corpora must be excluded (default True on mainnet 140; D13)."""
+    """True only when explicitly enabled via ``HONMONO_DT_COMMERCIAL_ONLY=1``.
+
+    Defaults to ``False`` (0) so all lane corpora are considered and trained on.
+    """
     raw = os.environ.get("HONMONO_DT_COMMERCIAL_ONLY", "").strip().lower()
     if raw in {"1", "true", "yes", "on"}:
         return True
     if raw in {"0", "false", "no", "off"}:
         return False
-    env_netuid = os.environ.get("HONMONO_NETUID", "").strip()
-    try:
-        active_netuid = int(env_netuid) if env_netuid else int(NETUID or 0)
-    except ValueError:
-        active_netuid = int(NETUID or 0)
-    return active_netuid == MAINNET_NETUID
+    return False
+
+
+def required_datasets_for_lane(
+    lane: Lane | str,
+    *,
+    commercial_only: bool | None = None,
+) -> tuple[str, ...]:
+    """Return every required dataset name a miner must train on for ``lane``."""
+    lane_obj = Lane.parse(lane)
+    strict = commercial_only_enabled() if commercial_only is None else bool(commercial_only)
+    req_fantasy = os.environ.get("HONMONO_DT_REQUIRE_FANTASYID", "").strip().lower() in {
+        "1", "true", "yes", "on",
+    }
+    base = list(
+        LANE_CORPORA.get(lane_obj, ())
+        if req_fantasy
+        else REQUIRED_LANE_CORPORA.get(lane_obj, ())
+    )
+    if strict:
+        base = [n for n in base if corpus_commercial_ok(n)]
+    return tuple(base)
+
+
+def missing_datasets_for_lane(
+    lane: Lane | str,
+    *,
+    commercial_only: bool | None = None,
+) -> list[str]:
+    """Return required datasets for ``lane`` that are not currently mounted locally."""
+    mounted = set(available_datasets(commercial_only=commercial_only))
+    return [
+        name
+        for name in required_datasets_for_lane(lane, commercial_only=commercial_only)
+        if name not in mounted
+    ]
 
 
 def data_root() -> Path | None:
@@ -110,7 +282,9 @@ def build_loaders() -> dict[str, DatasetLoader]:
             lane_obj = Lane.parse(name.removeprefix("commercial_"))
             out[name] = CommercialCorpusLoader(root, lane=lane_obj)
         elif cls is not None:
-            out[name] = cls(root)
+            loader = cls(root)
+            loader.name = name
+            out[name] = loader
     return out
 
 
@@ -178,6 +352,18 @@ def status_report() -> dict[str, object]:
         "data_root": str(data_root()) if data_root() else None,
         "commercial_only": strict,
         "available": available_datasets(commercial_only=strict),
+        "required_by_lane": {
+            ln.value: list(required_datasets_for_lane(ln, commercial_only=strict))
+            for ln in Lane
+        },
+        "missing_by_lane": {
+            ln.value: missing_datasets_for_lane(ln, commercial_only=strict)
+            for ln in Lane
+        },
+        "min_samples_by_dataset": {
+            name: min_samples_for_dataset(name) for name in _CORPUS_ENV
+        },
+        "expected_samples_by_dataset": dict(DATASET_EXPECTED_SAMPLES),
         "noncommercial_mounted": [
             {"name": n, "license": lic} for n, lic in noncommercial_mounted()
         ],

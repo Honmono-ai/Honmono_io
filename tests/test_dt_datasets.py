@@ -142,3 +142,590 @@ def test_d13_commercial_loader_and_commercial_only_gate(tmp_path: Path, monkeypa
     lic_open = next(c for c in doc_open["checks"] if c["name"] == "licence_review")
     assert lic_open["ok"] is False
     assert "realtext_v2" in lic_open["detail"]
+
+
+def _mount_all_photo_datasets(data: Path) -> None:
+    # Photo required: commercial_photo, tampered_ic13, rtm, realtext_v2
+    _rgb(data / "commercial" / "photo" / "authentic" / "a.png", (210, 210, 210))
+    _rgb(data / "commercial" / "photo" / "forged" / "f.png", (20, 20, 20))
+    _mask(data / "commercial" / "photo" / "masks" / "f.png", True)
+
+    _rgb(data / "tampered_ic13" / "authentic" / "ic_a.jpg", (210, 210, 210))
+    _rgb(data / "tampered_ic13" / "tampered" / "ic_f.jpg", (20, 20, 20))
+
+    _rgb(data / "rtm" / "JPEGImages" / "rtm_a.jpg", (210, 210, 210))
+    _rgb(data / "rtm" / "JPEGImages" / "rtm_f.jpg", (20, 20, 20))
+    _mask(data / "rtm" / "SegmentationClass" / "rtm_f.png", True)
+    (data / "rtm" / "train.txt").write_text("rtm_a\nrtm_f\n", encoding="utf-8")
+
+    _rgb(data / "realtext_v2" / "train" / "image" / "part000" / "rt_f.jpg", (20, 20, 20))
+    _mask(data / "realtext_v2" / "train" / "mask" / "part000" / "rt_f_mask.png", True)
+    _rgb(data / "realtext_v2" / "train" / "image" / "part002" / "rt_a.png", (210, 210, 210))
+
+
+def test_commercial_only_defaults_false_even_on_mainnet(monkeypatch):
+    from honmono.dt.datasets.registry import commercial_only_enabled, required_datasets_for_lane
+
+    monkeypatch.delenv("HONMONO_DT_COMMERCIAL_ONLY", raising=False)
+    monkeypatch.setenv("HONMONO_NETUID", "140")
+    assert commercial_only_enabled() is False
+    assert set(required_datasets_for_lane(Lane.SCAN)) == {
+        "commercial_scan",
+        "aiforge_doc",
+        "aiforge_doc_v2",
+        "t_sroie",
+        "rtm",
+        "tamperflow",
+    }
+    assert set(required_datasets_for_lane(Lane.PHOTO)) == {
+        "commercial_photo",
+        "tampered_ic13",
+        "rtm",
+        "realtext_v2",
+    }
+    assert set(required_datasets_for_lane(Lane.DIGITAL)) == {
+        "commercial_digital",
+        "realtext_v2",
+        "rtm",
+        "ostf",
+        "aiforge_doc",
+    }
+
+
+def test_tamperflow_loader_metadata_and_aiforge_v2_name(tmp_path: Path, monkeypatch):
+    import json
+
+    from honmono.dt.datasets.registry import build_loaders
+    from honmono.dt.datasets.tamperflow import TamperFlowLoader
+
+    tf = tmp_path / "tamperflow"
+    _rgb(tf / "images" / "kriyam_0001_C0.png", (20, 20, 20))
+    _rgb(tf / "images" / "kriyam_0002_C0.png", (220, 220, 220))
+    rows = [
+        {
+            "file_name": "images/kriyam_0001_C0.png",
+            "id": "kriyam_0001",
+            "tier": "C0",
+            "is_authentic": False,
+            "tamper_types": ["splice"],
+        },
+        {
+            "file_name": "images/kriyam_0002_C0.png",
+            "id": "kriyam_0002",
+            "tier": "C0",
+            "is_authentic": True,
+            "tamper_types": [],
+        },
+    ]
+    (tf / "metadata.jsonl").write_text("\n".join(json.dumps(r) for r in rows), encoding="utf-8")
+    samples = TamperFlowLoader(tf).load(Split.TRAIN)
+    assert len(samples) == 2
+    by_id = {s.sample_id: s for s in samples}
+    assert by_id["kriyam_0001_C0"].label == 1
+    assert by_id["kriyam_0001_C0"].family == "splice"
+    assert by_id["kriyam_0002_C0"].label == 0
+
+    # Verify aiforge_doc_v2 reports dataset="aiforge_doc_v2", not "aiforge_doc".
+    af2 = tmp_path / "aiforge_doc_v2" / "TrainingSet"
+    _rgb(af2 / "authentic" / "a.png")
+    monkeypatch.setenv("HONMONO_DATA_ROOT", str(tmp_path))
+    v2_samples = build_loaders()["aiforge_doc_v2"].load(Split.TRAIN)
+    assert v2_samples and all(s.dataset == "aiforge_doc_v2" for s in v2_samples)
+
+
+def test_miner_requires_all_lane_datasets_and_records_manifest(tmp_path: Path, monkeypatch):
+    from honmono.dt.miner_loop import run_miner_window
+    from honmono.dt.state import init_global
+    from honmono.dt.store import FileStore
+    from honmono.dt.update import load_update
+    from honmono.dt.windows import WindowConfig
+
+    data = tmp_path / "corpora"
+    # Mount only 1 of 4 photo datasets -> miner MUST refuse to train/submit.
+    _rgb(data / "tampered_ic13" / "authentic" / "ic_a.jpg")
+    monkeypatch.setenv("HONMONO_DATA_ROOT", str(data))
+    monkeypatch.setenv("HONMONO_DT_ALLOW_SYNTHETIC", "0")
+    monkeypatch.setenv("HONMONO_DT_REQUIRE_ALL_LANE_DATASETS", "1")
+    monkeypatch.setenv("HONMONO_DT_COMMERCIAL_ONLY", "0")
+
+    store = FileStore(tmp_path / "store")
+    seed_dir = tmp_path / "seed"
+    init_global(Lane.PHOTO, seed_dir, seed=7)
+    store.put_global(Lane.PHOTO.value, 0, seed_dir)
+    cfg = WindowConfig(window_blocks=100, update_blocks=10, put_blocks=60, reveal_blocks=10)
+
+    rep_missing = run_miner_window(
+        store=store, lane=Lane.PHOTO, hotkey="hk_partial", uid=1, block=15, window_cfg=cfg, steps=1,
+    )
+    assert rep_missing["status"] == "error"
+    assert rep_missing["reason"] == "missing_lane_datasets"
+    assert "commercial_photo" in rep_missing["missing_datasets"]
+    assert "realtext_v2" in rep_missing["missing_datasets"]
+    assert "rtm" in rep_missing["missing_datasets"]
+
+    # Mounting all 4 Photo datasets with tiny 2-image fake folders MUST be blocked by size check!
+    _mount_all_photo_datasets(data)
+    monkeypatch.delenv("HONMONO_DT_ALLOW_SMALL_DATASETS", raising=False)
+    rep_small = run_miner_window(
+        store=store, lane=Lane.PHOTO, hotkey="hk_small", uid=1, block=15, window_cfg=cfg, steps=1,
+    )
+    assert rep_small["status"] == "error"
+    assert rep_small["reason"] == "missing_lane_datasets"
+    assert "realtext_v2" in rep_small["undersized_datasets"]
+    assert "commercial_photo" in rep_small["undersized_datasets"]
+
+    # With CI small-dataset flag enabled, miner trains & records counts + fingerprints + steps.
+    monkeypatch.setenv("HONMONO_DT_ALLOW_SMALL_DATASETS", "1")
+    rep_ok = run_miner_window(
+        store=store, lane=Lane.PHOTO, hotkey="hk_full", uid=1, block=15, window_cfg=cfg, steps=20,
+    )
+    assert rep_ok["status"] == "ok"
+    assert set(rep_ok["datasets"]) == {"commercial_photo", "tampered_ic13", "rtm", "realtext_v2"}
+    assert rep_ok["train_steps"] == 20
+    assert rep_ok["effective_samples"] > 0
+    upd = load_update(store._update_dir(Lane.PHOTO.value, 0, "hk_full"))  # noqa: SLF001
+    assert set(upd.manifest.datasets or ()) == {
+        "commercial_photo", "tampered_ic13", "rtm", "realtext_v2",
+    }
+    assert upd.manifest.dataset_counts and upd.manifest.dataset_counts["realtext_v2"] >= 2
+    assert upd.manifest.dataset_fingerprints and "realtext_v2" in upd.manifest.dataset_fingerprints
+
+
+def test_validator_skips_evaluation_for_incomplete_datasets(tmp_path: Path, monkeypatch):
+    import honmono.dt.validator_loop as vloop
+    from honmono.dt.data import synthetic_task_batches
+    from honmono.dt.datasets.registry import required_datasets_for_lane
+    from honmono.dt.state import init_global
+    from honmono.dt.store import FileStore
+    from honmono.dt.train_local import train_local
+    from honmono.dt.windows import WindowConfig
+
+    monkeypatch.setenv("HONMONO_DT_COMMERCIAL_ONLY", "0")
+    monkeypatch.setenv("HONMONO_DT_REQUIRE_ALL_LANE_DATASETS", "1")
+    monkeypatch.setenv("HONMONO_ALLOWLIST_MODE", "open")
+    monkeypatch.delenv("HONMONO_DT_ALLOW_SMALL_DATASETS", raising=False)
+
+    store = FileStore(tmp_path / "store")
+    seed_dir = tmp_path / "seed"
+    gstate = init_global(Lane.PHOTO, seed_dir, seed=13)
+    store.put_global(Lane.PHOTO.value, 0, seed_dir)
+
+    batches = synthetic_task_batches(Lane.PHOTO, n=4, batch=2, size=64, seed=42, signal_strength=0.9)
+    full_photo_counts = {
+        "commercial_photo": 128,
+        "tampered_ic13": 589,
+        "rtm": 3444,
+        "realtext_v2": 13500,
+    }
+    # Miner A: missing datasets.
+    upd_a_dir = tmp_path / "upd_a"
+    train_local(gstate, batches, out=upd_a_dir, hotkey="hk_partial", steps=20, datasets=["rtm"])
+    store.put_update(Lane.PHOTO.value, 0, "hk_partial", upd_a_dir)
+
+    # Miner C: declares all datasets, but uses --smoke / undersized sample counts!
+    upd_c_dir = tmp_path / "upd_c"
+    train_local(
+        gstate,
+        batches,
+        out=upd_c_dir,
+        hotkey="hk_smoke",
+        steps=20,
+        datasets=required_datasets_for_lane(Lane.PHOTO),
+        dataset_counts={
+            "commercial_photo": 128,
+            "tampered_ic13": 589,
+            "rtm": 3444,
+            "realtext_v2": 50,  # undersized! (<10000)
+        },
+    )
+    store.put_update(Lane.PHOTO.value, 0, "hk_smoke", upd_c_dir)
+
+    # Miner D: low-capacity frozen-backbone cheater (only tweaks 1 parameter tensor!).
+    from honmono.dt.update import save_delta_update
+
+    frozen_local = {k: v.clone() for k, v in gstate.weights.items()}
+    first_key = next(k for k in sorted(frozen_local) if frozen_local[k].is_floating_point())
+    frozen_local[first_key] = frozen_local[first_key].float() + 0.05
+    upd_d_dir = tmp_path / "upd_d"
+    save_delta_update(
+        upd_d_dir,
+        global_state=gstate,
+        local=frozen_local,
+        hotkey="hk_frozen_backbone",
+        datasets=required_datasets_for_lane(Lane.PHOTO),
+        dataset_counts=full_photo_counts,
+        train_steps=20,
+    )
+    store.put_update(Lane.PHOTO.value, 0, "hk_frozen_backbone", upd_d_dir)
+
+    # Miner E: under-stepped cheater (only 3 steps < DT_MIN_TRAIN_STEPS=20).
+    upd_e_dir = tmp_path / "upd_e"
+    train_local(
+        gstate,
+        batches,
+        out=upd_e_dir,
+        hotkey="hk_lazy_steps",
+        steps=3,
+        datasets=required_datasets_for_lane(Lane.PHOTO),
+        dataset_counts=full_photo_counts,
+    )
+    store.put_update(Lane.PHOTO.value, 0, "hk_lazy_steps", upd_e_dir)
+
+    # Miner B: honest full-capacity miner on ALL required full-size Photo datasets.
+    upd_b_dir = tmp_path / "upd_b"
+    train_local(
+        gstate,
+        batches,
+        out=upd_b_dir,
+        hotkey="hk_full",
+        steps=20,
+        datasets=required_datasets_for_lane(Lane.PHOTO),
+        dataset_counts=full_photo_counts,
+    )
+    store.put_update(Lane.PHOTO.value, 0, "hk_full", upd_b_dir)
+
+    evaluated_hotkeys: list[str] = []
+    real_score = vloop.score_update
+
+    def spy_score(*args, **kwargs):
+        evaluated_hotkeys.append(str(kwargs.get("hotkey_override") or args[1].manifest.hotkey))
+        return real_score(*args, **kwargs)
+
+    monkeypatch.setattr(vloop, "score_update", spy_score)
+
+    cfg = WindowConfig(window_blocks=100, update_blocks=10, put_blocks=60, reveal_blocks=10)
+    rep = vloop.run_validator_window(
+        store=store,
+        lane=Lane.PHOTO,
+        block=85,
+        window_cfg=cfg,
+        peers_path=tmp_path / "peers.json",
+        holdout_batches=batches,
+        merge_quorum=1,
+        require_all_datasets=True,
+    )
+    # NONE of the gaming miners were ever evaluated; ONLY honest Miner B was evaluated!
+    assert evaluated_hotkeys == ["hk_full"]
+    assert "hk_partial" in rep["incomplete_datasets"]
+    assert "hk_smoke" in rep["undersized_datasets"]
+    assert "hk_frozen_backbone" in rep["low_capacity_blocked"]
+    assert "hk_lazy_steps" in rep["low_capacity_blocked"]
+    assert rep["miner_outcomes"]["hk_partial"]["status"] == "blocked_incomplete_datasets"
+    assert rep["miner_outcomes"]["hk_smoke"]["status"] == "blocked_undersized_datasets"
+    assert rep["miner_outcomes"]["hk_frozen_backbone"]["status"] == "blocked_low_capacity"
+    assert rep["miner_outcomes"]["hk_lazy_steps"]["status"] == "blocked_low_capacity"
+    for bad in ("hk_partial", "hk_smoke", "hk_frozen_backbone", "hk_lazy_steps"):
+        assert rep["shares"].get(bad, 0.0) == 0.0
+
+
+def test_per_dataset_holdout_catches_spoofed_single_dataset_miner(tmp_path: Path, monkeypatch):
+    import torch
+
+    from honmono.dt.score import score_update_per_dataset
+    from honmono.dt.state import init_global
+    from honmono.dt.train_local import train_local
+
+    monkeypatch.setenv("HONMONO_DT_BACKBONE", "starter")
+
+    def _balanced_batches(seed: int, *, invert: bool = False) -> list[tuple[torch.Tensor, torch.Tensor]]:
+        g = torch.Generator().manual_seed(seed)
+        out = []
+        for _ in range(4):
+            labels = torch.tensor([0.0, 1.0, 0.0, 1.0], dtype=torch.float32)
+            pixels = torch.randint(96, 160, (4, 3, 64, 64), generator=g, dtype=torch.uint8)
+            for i in range(4):
+                is_pos = (labels[i] < 0.5) if invert else (labels[i] >= 0.5)
+                if is_pos:
+                    pixels[i, :, :32, :32] = 240
+                else:
+                    pixels[i, :, :32, :32] = 15
+            out.append((pixels, labels))
+        return out
+
+    gstate = init_global(Lane.SCAN, tmp_path / "g", seed=19)
+    ds1 = _balanced_batches(101, invert=False)
+    # Dataset 2 has the opposite label correlation -> training ONLY on ds1 will fail ds2!
+    ds2_opposite = _balanced_batches(101, invert=True)
+
+    upd = train_local(
+        gstate,
+        ds1,
+        out=tmp_path / "spoof",
+        hotkey="hk_spoof",
+        steps=20,
+        lr=1e-3,
+        datasets=["a", "b"],
+    )
+    scored = score_update_per_dataset(
+        gstate,
+        upd,
+        {"a": ds1, "b": ds2_opposite},
+        require_all_slices=True,
+    )
+    assert scored.score == 0.0
+    assert scored.dataset_coverage < 1.0
+
+    # Verify both slices passing yields positive score when trained on both aligned slices.
+    ds2_aligned = _balanced_batches(202, invert=False)
+    interleaved = [b for pair in zip(ds1, ds2_aligned) for b in pair]
+    upd_honest = train_local(
+        gstate,
+        interleaved,
+        out=tmp_path / "honest",
+        hotkey="hk_honest",
+        steps=24,
+        lr=1e-3,
+        datasets=["a", "b"],
+    )
+    scored_honest = score_update_per_dataset(
+        gstate,
+        upd_honest,
+        {"a": ds1, "b": ds2_aligned},
+        require_all_slices=True,
+    )
+    assert scored_honest.dataset_coverage == 1.0
+    assert scored_honest.score > 0.0
+    assert scored_honest.slice_scores is not None
+    # Verify Harmonic Mean aggregation (<= arithmetic mean, strictly penalizes lopsided slices).
+    vals = list(scored_honest.slice_scores.values())
+    expected_hm = len(vals) / sum(1.0 / v for v in vals)
+    assert abs(scored_honest.score - expected_hm) < 1e-9
+
+
+def test_strict_quality_blocks_false_alarm_spike_and_bal_acc_drop(tmp_path: Path, monkeypatch):
+    import honmono.dt.score as score_mod
+    from honmono.dt.data import synthetic_task_batches
+    from honmono.dt.score import ModelMetrics, score_update_rich
+    from honmono.dt.state import init_global
+    from honmono.dt.train_local import train_local
+
+    gstate = init_global(Lane.SCAN, tmp_path / "g", seed=7)
+    batches = synthetic_task_batches(Lane.SCAN, n=2, batch=2, size=64, seed=5)
+    upd = train_local(gstate, batches, out=tmp_path / "u", hotkey="hk_fa", steps=5)
+
+    # Simulate an update that lowers BCE slightly (+0.05) and holds MCC flat,
+    # BUT spikes false-alarm rate by +0.10 (exceeding DT_MAX_FA_INCREASE=0.03).
+    parent_m = ModelMetrics(bce_loss=0.60, mask_loss=None, mcc=0.50, fa_rate=0.05, balanced_accuracy=0.80)
+    after_fa_spike = ModelMetrics(bce_loss=0.55, mask_loss=None, mcc=0.50, fa_rate=0.15, balanced_accuracy=0.80)
+    monkeypatch.setattr(score_mod, "_eval_model", lambda _net, _b: after_fa_spike)
+    s_fa = score_update_rich(gstate, upd, batches, parent_metrics=parent_m, strict_quality=True)
+    assert s_fa.score == 0.0
+
+    # Simulate a balanced-accuracy drop (-0.05 > DT_MAX_BAL_ACC_DROP=0.01) -> zeroed!
+    after_bal_drop = ModelMetrics(bce_loss=0.55, mask_loss=None, mcc=0.50, fa_rate=0.05, balanced_accuracy=0.75)
+    monkeypatch.setattr(score_mod, "_eval_model", lambda _net, _b: after_bal_drop)
+    s_bal = score_update_rich(gstate, upd, batches, parent_metrics=parent_m, strict_quality=True)
+    assert s_bal.score == 0.0
+
+    # Honest improvement across BCE, MCC, FA, and Balanced Accuracy -> positive score!
+    after_good = ModelMetrics(bce_loss=0.50, mask_loss=None, mcc=0.60, fa_rate=0.04, balanced_accuracy=0.85)
+    monkeypatch.setattr(score_mod, "_eval_model", lambda _net, _b: after_good)
+    s_good = score_update_rich(gstate, upd, batches, parent_metrics=parent_m, strict_quality=True)
+    assert s_good.score > 0.10
+
+
+def test_redteam_six_security_fixes(tmp_path: Path, monkeypatch):
+    import pytest
+    import torch
+
+    import honmono.dt.validator_loop as vloop
+    from honmono.dt.aggregate import aggregate_updates
+    from honmono.dt.data import synthetic_task_batches
+    from honmono.dt.datasets.registry import required_datasets_for_lane
+    from honmono.dt.score import ContributionScore, score_update
+    from honmono.dt.state import init_global
+    from honmono.dt.store import FileStore
+    from honmono.dt.train_local import train_local
+    from honmono.dt.update import save_delta_update
+    from honmono.dt.windows import WindowConfig
+
+    monkeypatch.setenv("HONMONO_DT_BACKBONE", "starter")
+    monkeypatch.setenv("HONMONO_DT_COMMERCIAL_ONLY", "0")
+    monkeypatch.setenv("HONMONO_DT_REQUIRE_ALL_LANE_DATASETS", "1")
+    monkeypatch.setenv("HONMONO_ALLOWLIST_MODE", "open")
+
+    store = FileStore(tmp_path / "store")
+    seed_dir = tmp_path / "seed"
+    gstate = init_global(Lane.PHOTO, seed_dir, seed=29)
+    store.put_global(Lane.PHOTO.value, 0, seed_dir)
+
+    full_photo_counts = {
+        "commercial_photo": 128,
+        "tampered_ic13": 589,
+        "rtm": 3444,
+        "realtext_v2": 13500,
+    }
+    full_ds = required_datasets_for_lane(Lane.PHOTO)
+
+    # Fix #2: Frozen-backbone + Gaussian noise sprinkling across all frozen layers MUST still be caught!
+    sprinkled = {}
+    trainable_keys = [
+        k
+        for k in sorted(gstate.weights)
+        if gstate.weights[k].is_floating_point()
+        and not k.endswith(("running_mean", "running_var", "num_batches_tracked"))
+    ]
+    g = torch.Generator().manual_seed(7)
+    for idx, k in enumerate(sorted(gstate.weights)):
+        base = gstate.weights[k].clone()
+        if k == trainable_keys[-1]:
+            sprinkled[k] = base.float() + 2.0  # head-only large update
+        elif k in trainable_keys:
+            sprinkled[k] = base.float() + 1e-5 * torch.randn(base.shape, generator=g)  # noise sprinkle
+        else:
+            sprinkled[k] = base
+    upd_sprinkle = save_delta_update(
+        tmp_path / "sprinkle",
+        global_state=gstate,
+        local=sprinkled,
+        hotkey="hk_sprinkle",
+        datasets=full_ds,
+        dataset_counts=full_photo_counts,
+        train_steps=20,
+    )
+    ok_cap, msg_cap, _ = vloop._check_update_capacity(gstate, upd_sprinkle)  # noqa: SLF001
+    assert ok_cap is False
+    assert "top-2" in msg_cap
+
+    # Fix #3: BatchNorm running_var poisoning rejected by capacity, scoring, and aggregation!
+    bn_keys = [k for k in gstate.weights if k.endswith("running_var")]
+    if bn_keys:
+        poisoned = {k: v.clone() for k, v in gstate.weights.items()}
+        poisoned[bn_keys[0]] = torch.full_like(poisoned[bn_keys[0]].float(), -5.0)
+        upd_bn = save_delta_update(
+            tmp_path / "bn_poison",
+            global_state=gstate,
+            local=poisoned,
+            hotkey="hk_bn",
+            datasets=full_ds,
+            dataset_counts=full_photo_counts,
+            train_steps=20,
+        )
+        ok_bn, msg_bn, _ = vloop._check_update_capacity(gstate, upd_bn)  # noqa: SLF001
+        assert ok_bn is False and "running_var" in msg_bn
+        batches_small = synthetic_task_batches(Lane.PHOTO, n=2, batch=2, size=64, seed=1)
+        with pytest.raises(ValueError, match="running_var"):
+            score_update(gstate, upd_bn, batches_small)
+        agg = aggregate_updates(
+            gstate,
+            [upd_bn],
+            [ContributionScore("hk_bn", 0.5, 0.7, 0.2)],
+            out=tmp_path / "agg_bn",
+        )
+        assert "hk_bn" in agg.dropped and not agg.used
+
+    # Fix #4: Multi-round replay lookback catches winners from round - 3!
+    store.put_round_winner_sketches(
+        "scan", 1, digests={"hk_old": "deadbeef"}, projections={"hk_old": [1.0, 0.0]},
+    )
+    prev_sketches = store.get_prev_round_winner_sketches("scan", 4, lookback_rounds=5)
+    assert any(d == "deadbeef" for _, d, _ in prev_sketches)
+
+    # Fix #5: Path traversal sanitized in _update_dir + effective_samples persisted in miner_work!
+    safe_dir = store._update_dir("scan", 0, "../../../etc/passwd")  # noqa: SLF001
+    assert (store.root / "updates" / "scan" / "r0").resolve() in safe_dir.resolve().parents
+    store.save_miner_work(
+        "scan", "hk1", 0, weights=gstate.weights, global_digest=gstate.digest,
+        steps=20, digest="abc", effective_samples=80,
+    )
+    work = store.load_miner_work("scan", "hk1", 0, global_digest=gstate.digest)
+    assert work is not None and work["meta"]["effective_samples"] == 80
+
+    # Fix #1: Failing PoC zeroes score BEFORE receipt & agreed shares so consensus NEVER pays cheaters!
+    batches = synthetic_task_batches(Lane.PHOTO, n=4, batch=2, size=64, seed=9, signal_strength=0.95)
+    upd_poc_dir = tmp_path / "upd_poc"
+    train_local(
+        gstate,
+        batches,
+        out=upd_poc_dir,
+        hotkey="hk_poc_fail",
+        steps=20,
+        datasets=full_ds,
+        dataset_counts=full_photo_counts,
+    )
+    store.put_update(Lane.PHOTO.value, 0, "hk_poc_fail", upd_poc_dir)
+    monkeypatch.setattr(
+        vloop,
+        "score_update",
+        lambda *a, **kw: ContributionScore("hk_poc_fail", 0.25, 0.70, 0.45),
+    )
+    monkeypatch.setattr(vloop, "_poc_for_update", lambda *a, **kw: 0.0)
+    cfg = WindowConfig(window_blocks=100, update_blocks=10, put_blocks=60, reveal_blocks=10)
+    rep = vloop.run_validator_window(
+        store=store,
+        lane=Lane.PHOTO,
+        block=85,
+        window_cfg=cfg,
+        peers_path=tmp_path / "peers_poc.json",
+        holdout_batches=batches,
+        merge_quorum=1,
+        require_all_datasets=True,
+    )
+    assert rep["scores"]["hk_poc_fail"] == 0.0
+    assert rep["shares"].get("hk_poc_fail", 0.0) == 0.0
+    assert rep["miner_outcomes"]["hk_poc_fail"]["status"] == "failed_poc"
+
+
+def test_allowlist_skips_evaluation_and_miner_max_items_caps_memory(tmp_path: Path, monkeypatch):
+    import honmono.dt.validator_loop as vloop
+    from honmono.dt.data import synthetic_task_batches, training_batches_for_miner_with_meta
+    from honmono.dt.state import init_global
+    from honmono.dt.store import FileStore
+    from honmono.dt.train_local import train_local
+    from honmono.dt.windows import WindowConfig
+
+    # Fix #1: Disallowed miner MUST be blocked BEFORE score_update() is ever called.
+    monkeypatch.setenv("HONMONO_DT_BACKBONE", "starter")
+    monkeypatch.setenv("HONMONO_DT_ALLOWLIST", "hk_allowed")
+    monkeypatch.setenv("HONMONO_DT_ALLOWLIST_MODE", "allow")
+    monkeypatch.setenv("HONMONO_DT_ALLOWLIST_SYNC", "0")
+
+    store = FileStore(tmp_path / "store")
+    gstate = init_global(Lane.SCAN, tmp_path / "seed", seed=3)
+    store.put_global(Lane.SCAN.value, 0, tmp_path / "seed")
+    batches = synthetic_task_batches(Lane.SCAN, n=4, batch=2, size=64, seed=5)
+    for hk in ("hk_allowed", "hk_blocked"):
+        d = tmp_path / hk
+        train_local(gstate, batches, out=d, hotkey=hk, steps=4)
+        store.put_update(Lane.SCAN.value, 0, hk, d)
+
+    scored_hks: list[str] = []
+    real_score = vloop.score_update
+
+    def spy_score(*args, **kwargs):
+        scored_hks.append(str(kwargs.get("hotkey_override") or args[1].manifest.hotkey))
+        return real_score(*args, **kwargs)
+
+    monkeypatch.setattr(vloop, "score_update", spy_score)
+    cfg = WindowConfig(window_blocks=100, update_blocks=10, put_blocks=60, reveal_blocks=10)
+    rep = vloop.run_validator_window(
+        store=store,
+        lane=Lane.SCAN,
+        block=85,
+        window_cfg=cfg,
+        peers_path=tmp_path / "peers.json",
+        holdout_batches=batches,
+        merge_quorum=1,
+        require_all_datasets=False,
+    )
+    assert scored_hks == ["hk_allowed"]
+    assert "hk_blocked" in rep["blocked"]
+    assert rep["miner_outcomes"]["hk_blocked"]["status"] == "blocked_allowlist"
+
+    # Fix #2: max_items caps decoded items per miner tick (prevents OOM on full datasets).
+    data = tmp_path / "corpora"
+    for i in range(12):
+        _rgb(data / "commercial" / "photo" / "authentic" / f"a{i}.png")
+        _rgb(data / "tampered_ic13" / "authentic" / f"ic{i}.jpg")
+        _rgb(data / "rtm" / "JPEGImages" / f"r{i}.jpg")
+        _rgb(data / "realtext_v2" / "train" / "image" / "part002" / f"rt{i}.png")
+    monkeypatch.setenv("HONMONO_DATA_ROOT", str(data))
+    monkeypatch.setenv("HONMONO_DT_COMMERCIAL_ONLY", "0")
+    monkeypatch.setenv("HONMONO_DT_ALLOW_SMALL_DATASETS", "1")
+    b1, ds1, _c1, _f1 = training_batches_for_miner_with_meta(
+        Lane.PHOTO, uid=1, round_index=0, batch_size=4, size=32,
+        allow_synthetic=False, max_items=8, item_offset=0,
+    )
+    assert len(ds1) == 4
+    total_decoded = sum(int(batch[0].shape[0]) for batch in b1)
+    assert total_decoded == 8

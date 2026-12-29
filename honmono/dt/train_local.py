@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from pathlib import Path
 
 import torch
@@ -31,6 +32,11 @@ def train_local(
     lr: float = 1e-3,
     device: str | None = None,
     start_weights: dict[str, torch.Tensor] | None = None,
+    datasets: Sequence[str] | None = None,
+    dataset_counts: dict[str, int] | None = None,
+    dataset_fingerprints: dict[str, str] | None = None,
+    prior_steps: int = 0,
+    prior_effective_samples: int = 0,
 ) -> WeightUpdate:
     """Few SGD steps on holdout-style (inputs uint8 NCHW, labels float). CPU-first."""
     if not batches:
@@ -46,9 +52,11 @@ def train_local(
     opt = torch.optim.SGD(net.parameters(), lr=lr, momentum=0.9)
 
     mask_weight = float(DT_SCORE_MASK_WEIGHT)
+    samples_seen = int(prior_effective_samples)
     for step in range(int(steps)):
         batch = batches[step % len(batches)]
         inputs, labels = batch[0], batch[1]
+        samples_seen += int(labels.numel())
         inputs = inputs.to(dev)
         labels = labels.to(dev)
         # Starter expects uint8-like 0..255
@@ -74,10 +82,21 @@ def train_local(
             if picked.numel():
                 loss = loss + mask_weight * picked.mean()
         loss.backward()
+        torch.nn.utils.clip_grad_norm_(net.parameters(), max_norm=5.0)
         opt.step()
 
     local = state_dict_cpu(net)
-    return save_delta_update(out, global_state=global_state, local=local, hotkey=hotkey)
+    return save_delta_update(
+        out,
+        global_state=global_state,
+        local=local,
+        hotkey=hotkey,
+        datasets=datasets,
+        dataset_counts=dataset_counts,
+        dataset_fingerprints=dataset_fingerprints,
+        train_steps=int(prior_steps) + int(steps),
+        effective_samples=samples_seen,
+    )
 
 
 def synthetic_batches(

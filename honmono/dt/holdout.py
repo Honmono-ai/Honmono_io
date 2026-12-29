@@ -218,6 +218,157 @@ def gate_batches_for_validator(
     )
 
 
+def _items_by_dataset_from_holdout_root(root: Path, lane: Lane) -> dict[str, list[TrainItem]]:
+    """Detect per-dataset holdout subfolders ``root/{lane}/{dataset}/authentic|forged``."""
+    lane_dir = root / lane.value
+    search = lane_dir if lane_dir.is_dir() else root
+    if not search.is_dir():
+        return {}
+    reserved = {
+        "authentic", "bonafide", "real", "genuine", "pristine",
+        "forged", "fake", "tampered", "attack", "fraud",
+        "masks", "mask",
+    }
+    slices: dict[str, list[TrainItem]] = {}
+    for child in sorted(search.iterdir()):
+        if not child.is_dir() or child.name.startswith("."):
+            continue
+        if child.name.lower() in reserved:
+            continue
+        sub_items = _items_from_holdout_root(child, lane)
+        if sub_items:
+            slices[child.name.lower()] = sub_items
+    return slices
+
+
+def load_sealed_holdout_slices(
+    lane: Lane | str,
+    *,
+    round_index: int = 0,
+    validator_hotkey: str = "",
+    exclude_paths: set[Path] | None = None,
+) -> dict[str, list[TrainItem]]:
+    """Load stratified per-dataset sealed holdout slices (equal quota per dataset)."""
+    lane_obj = Lane.parse(lane)
+    secret = (
+        os.environ.get("HONMONO_DT_HOLDOUT_SECRET")
+        or DT_HOLDOUT_SECRET
+        or os.environ.get("HONMONO_TESTSET_SEED", "")
+        or ""
+    ).strip()
+    if not secret:
+        allow_synth = (os.environ.get("HONMONO_DT_ALLOW_SYNTHETIC") or "0").strip().lower() in {
+            "1", "true", "yes", "on",
+        }
+        if not allow_synth:
+            raise FileNotFoundError(
+                "HONMONO_DT_HOLDOUT_SECRET (local per-validator secret) is required unless "
+                "HONMONO_DT_ALLOW_SYNTHETIC=1"
+            )
+        secret = "honmono-dev-insecure"
+
+    root_raw = (os.environ.get("HONMONO_DT_HOLDOUT_ROOT") or DT_HOLDOUT_ROOT).strip()
+    candidates: list[Path] = []
+    if root_raw:
+        candidates.append(Path(root_raw).expanduser())
+    try:
+        from honmono.dt.datasets.registry import data_root
+
+        dr = data_root()
+        if dr is not None:
+            candidates.append(dr / "holdout")
+    except Exception:  # noqa: BLE001
+        pass
+
+    raw_slices: dict[str, list[TrainItem]] = {}
+    for candidate in candidates:
+        raw_slices = _items_by_dataset_from_holdout_root(candidate, lane_obj)
+        if len(raw_slices) >= 2:
+            break
+    if len(raw_slices) < 2:
+        items = load_sealed_holdout_items(
+            lane_obj,
+            round_index=round_index,
+            validator_hotkey=validator_hotkey,
+            exclude_paths=exclude_paths,
+        )
+        return {"all": items} if items else {}
+
+    per_slice = max(2, int(DT_HOLDOUT_N) // len(raw_slices))
+    rotated: dict[str, list[TrainItem]] = {}
+    for ds_name, items in sorted(raw_slices.items()):
+        pool = items
+        if exclude_paths:
+            disjoint = [it for it in items if it.path not in exclude_paths]
+            if disjoint:
+                pool = disjoint
+        rotated[ds_name] = _select_rotated(
+            pool,
+            lane=f"{lane_obj.value}:{ds_name}",
+            round_index=round_index,
+            secret=secret,
+            n=per_slice,
+            validator_hotkey=validator_hotkey,
+        )
+    return rotated
+
+
+def holdout_slices_for_validator(
+    lane: Lane | str,
+    *,
+    round_index: int = 0,
+    batch_size: int = 4,
+    size: int | None = None,
+    n_batches_per_slice: int | None = None,
+    allow_synthetic: bool = True,
+    validator_hotkey: str = "",
+    exclude_paths: set[Path] | None = None,
+) -> dict[str, list[tuple]]:
+    """Validator-only per-dataset holdout batches for strict all-dataset coverage checks."""
+    from honmono.dt.constants import DT_HOLDOUT_SIZE
+
+    lane_obj = Lane.parse(lane)
+    eff_size = int(DT_HOLDOUT_SIZE if size is None else size)
+    try:
+        slices = load_sealed_holdout_slices(
+            lane_obj,
+            round_index=round_index,
+            validator_hotkey=validator_hotkey,
+            exclude_paths=exclude_paths,
+        )
+    except FileNotFoundError:
+        if allow_synthetic:
+            return {}
+        raise
+    if len(slices) < 2:
+        return {}
+    secret = (
+        os.environ.get("HONMONO_DT_HOLDOUT_SECRET")
+        or DT_HOLDOUT_SECRET
+        or os.environ.get("HONMONO_TESTSET_SEED", "")
+        or "honmono-dev-insecure"
+    )
+    out: dict[str, list[tuple]] = {}
+    for ds_name, items in sorted(slices.items()):
+        batches = batches_from_items(
+            items,
+            batch_size=batch_size,
+            size=eff_size,
+            include_masks=True,
+            seed=_rotation_seed(
+                f"{lane_obj.value}:{ds_name}",
+                round_index,
+                secret,
+                validator_hotkey=validator_hotkey,
+            ),
+        )
+        if batches:
+            out[ds_name] = (
+                batches if n_batches_per_slice is None else batches[: max(1, int(n_batches_per_slice))]
+            )
+    return out
+
+
 def holdout_batches_for_validator(
     lane: Lane | str,
     *,

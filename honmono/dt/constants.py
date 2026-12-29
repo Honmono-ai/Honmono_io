@@ -163,6 +163,31 @@ DT_ALLOW_SYNTHETIC_HOLDOUT: Final[str] = _env("HONMONO_DT_ALLOW_SYNTHETIC", "0")
 DT_MERGE_QUORUM: Final[int] = max(1, _env_int("HONMONO_DT_MERGE_QUORUM", 2))
 # When API sync is configured but fetch fails with no cache → lock (allow+empty).
 DT_ALLOWLIST_FAIL_CLOSED: Final[str] = _env("HONMONO_DT_ALLOWLIST_FAIL_CLOSED", "1").lower()
+# Require miners to train on ALL required datasets for their chosen lane; incomplete
+# submissions are rejected before model evaluation and receive zero rewards.
+DT_REQUIRE_ALL_LANE_DATASETS: Final[str] = _env("HONMONO_DT_REQUIRE_ALL_LANE_DATASETS", "1").lower()
+# Minimum capacity & anti-gaming gates (pre-evaluation + holdout quality):
+# - DT_MIN_DELTA_NORM: rejects zero / no-op micro-deltas before evaluation.
+# - DT_MIN_ACTIVE_PARAM_FRACTION: >=50% of trainable layers must be updated (blocks frozen-backbone / head-only gaming).
+# - DT_MIN_TRAIN_STEPS: minimum SGD steps declared per window.
+# - DT_MAX_FA_INCREASE: max allowed False Alarm Rate jump on holdout (protects authentic docs).
+# - DT_MAX_BAL_ACC_DROP: max allowed Balanced Accuracy drop on holdout (blocks all-forged/all-auth gaming).
+# - DT_MIN_SCORE_GAIN: minimum positive gain required to earn rewards (blocks random noise ticks).
+DT_MIN_DELTA_NORM: Final[float] = max(0.0, _env_float("HONMONO_DT_MIN_DELTA_NORM", 1e-4))
+DT_MIN_ACTIVE_PARAM_FRACTION: Final[float] = max(
+    0.0, min(1.0, _env_float("HONMONO_DT_MIN_ACTIVE_PARAM_FRACTION", 0.50)),
+)
+# Max fraction of total delta L2^2 energy allowed in the top 2 parameter tensors
+# (defeats frozen-backbone head-only training + Gaussian noise sprinkling).
+DT_MAX_TOP2_LAYER_ENERGY: Final[float] = max(
+    0.1, min(1.0, _env_float("HONMONO_DT_MAX_TOP2_LAYER_ENERGY", 0.85)),
+)
+# Number of prior rounds of winning updates checked for cross-round replay attacks.
+DT_REPLAY_LOOKBACK_ROUNDS: Final[int] = max(1, _env_int("HONMONO_DT_REPLAY_LOOKBACK_ROUNDS", 5))
+DT_MIN_TRAIN_STEPS: Final[int] = max(1, _env_int("HONMONO_DT_MIN_TRAIN_STEPS", 20))
+DT_MAX_FA_INCREASE: Final[float] = max(0.0, _env_float("HONMONO_DT_MAX_FA_INCREASE", 0.03))
+DT_MAX_BAL_ACC_DROP: Final[float] = max(0.0, _env_float("HONMONO_DT_MAX_BAL_ACC_DROP", 0.01))
+DT_MIN_SCORE_GAIN: Final[float] = max(0.0, _env_float("HONMONO_DT_MIN_SCORE_GAIN", 1e-4))
 
 GLOBAL_WEIGHTS: Final[str] = "model.safetensors"
 GLOBAL_META: Final[str] = "global.json"
@@ -205,6 +230,16 @@ def scoring_params_digest() -> str:
         "min_quorum_stake_fraction": round(float(DT_MIN_QUORUM_STAKE_FRACTION), 8),
         "holdout_n": int(DT_HOLDOUT_N),
         "holdout_size": int(DT_HOLDOUT_SIZE),
+        "require_all_lane_datasets": str(DT_REQUIRE_ALL_LANE_DATASETS).lower()
+        in {"1", "true", "yes", "on"},
+        "min_delta_norm": round(float(DT_MIN_DELTA_NORM), 8),
+        "min_active_param_fraction": round(float(DT_MIN_ACTIVE_PARAM_FRACTION), 8),
+        "max_top2_layer_energy": round(float(DT_MAX_TOP2_LAYER_ENERGY), 8),
+        "replay_lookback_rounds": int(DT_REPLAY_LOOKBACK_ROUNDS),
+        "min_train_steps": int(DT_MIN_TRAIN_STEPS),
+        "max_fa_increase": round(float(DT_MAX_FA_INCREASE), 8),
+        "max_bal_acc_drop": round(float(DT_MAX_BAL_ACC_DROP), 8),
+        "min_score_gain": round(float(DT_MIN_SCORE_GAIN), 8),
     }
     raw = json.dumps(params, sort_keys=True, separators=(",", ":")).encode("utf-8")
     return hashlib.sha256(raw).hexdigest()[:32]
