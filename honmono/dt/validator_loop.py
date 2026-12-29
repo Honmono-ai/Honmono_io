@@ -536,12 +536,12 @@ def _check_update_capacity(
         trainable_tensors += 1
         sq_parts.append(norm_sq)
         layer_energies.append(norm_sq)
-        if (norm_sq ** 0.5) > 1e-7:
+        if math.sqrt(max(0.0, norm_sq)) > 1e-7:
             active_tensors += 1
 
     total_energy = math.fsum(sq_parts)
-    total_norm = total_energy ** 0.5
-    bn_norm = math.fsum(bn_sq_parts) ** 0.5
+    total_norm = math.sqrt(max(0.0, total_energy))
+    bn_norm = math.sqrt(max(0.0, math.fsum(bn_sq_parts)))
     active_frac = (
         float(active_tensors) / float(trainable_tensors)
         if trainable_tensors > 0
