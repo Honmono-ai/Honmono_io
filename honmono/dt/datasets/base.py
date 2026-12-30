@@ -5,6 +5,7 @@ from __future__ import annotations
 import os
 from abc import ABC, abstractmethod
 from collections.abc import Iterable, Sequence
+from functools import lru_cache
 from pathlib import Path
 
 from honmono.core.lanes import Lane
@@ -13,6 +14,34 @@ from honmono.dt.datasets.types import Domain, ForgerySample, Split
 IMAGE_EXTS: frozenset[str] = frozenset({
     ".jpg", ".jpeg", ".png", ".bmp", ".tif", ".tiff", ".webp",
 })
+
+_SPLIT_DIR_NAMES: frozenset[str] = frozenset({
+    "train", "val", "test", "holdout", "trainingset", "testingset",
+})
+
+
+def resolve_split_dir(root: Path, split: Split) -> Path | None:
+    """Return the folder for ``split``, or ``None`` if split dirs exist without it.
+
+    Prevents falling back to ``root`` (and mislabeling another split's pages)
+    when a corpus is split into ``train/`` / ``test/`` subdirectories and a
+    missing split such as ``val`` or ``holdout`` is requested. Flat single-split
+    roots (no split subdirectories) still fall back to ``root``.
+    """
+    for name in (split.value, split.value.capitalize()):
+        cand = root / name
+        if cand.is_dir():
+            return cand
+    try:
+        has_split_dirs = any(
+            child.is_dir() and child.name.lower() in _SPLIT_DIR_NAMES
+            for child in root.iterdir()
+        )
+    except OSError:
+        has_split_dirs = False
+    if has_split_dirs:
+        return None
+    return root
 
 
 def env_root(name: str, default: str = "") -> Path | None:
@@ -60,17 +89,32 @@ def sibling_mask(image: Path, mask_dirs: Sequence[Path] | None = None) -> Path |
     return None
 
 
-def mask_is_all_zero(path: Path) -> bool:
-    """Return True if mask image is unreadable-empty or has all zero pixels (authentic crop)."""
+@lru_cache(maxsize=None)
+def _mask_is_all_zero_cached(path_str: str, mtime_ns: int, size: int) -> bool:
+    del mtime_ns, size
     try:
         import numpy as np
         from PIL import Image
 
-        with Image.open(path) as im:
+        with Image.open(path_str) as im:
             arr = np.asarray(im.convert("L"))
         return bool(arr.size == 0 or arr.max() == 0)
     except Exception:  # noqa: BLE001
         return False
+
+
+def mask_is_all_zero(path: Path) -> bool:
+    """Return True if mask image is unreadable-empty or has all zero pixels (authentic crop).
+
+    Results are memoized by ``(resolved_path, mtime_ns, size)`` so each mask file is
+    decoded at most once across miners and ticks while staying fresh if modified.
+    """
+    try:
+        st = path.stat()
+        resolved = str(path.resolve())
+    except OSError:
+        return False
+    return _mask_is_all_zero_cached(resolved, int(st.st_mtime_ns), int(st.st_size))
 
 
 def is_mask_path(path: Path, *, root: Path | None = None) -> bool:

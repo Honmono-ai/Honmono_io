@@ -1,6 +1,6 @@
 # Mining on Honmono
 
-Product path is **commit–reveal distributed training** (mechanism `1.3.0-dt`). Miners pull the shared global `θ`, train locally, commit a window-scoped multi-lane `dt2` digest on chain, and reveal their weight updates on their own Hugging Face repo. Miners do not ship `model.py`.
+Product path is **commit–reveal distributed training** (mechanism `1.5.0-dt`). Miners pull the shared global `θ`, train locally, commit a window-scoped multi-lane `dt2` digest on chain, and reveal their weight updates on their own Hugging Face repo. Miners do not ship `model.py`.
 
 Start here: [README_MINER.md](README_MINER.md) · [miner_setup.md](miner_setup.md) · [distributed_training.md](distributed_training.md) · [miner_caps.md](miner_caps.md).
 
@@ -16,7 +16,7 @@ Start here: [README_MINER.md](README_MINER.md) · [miner_setup.md](miner_setup.m
 - `pip install -e '.[chain,torch]'`
 - Read access to `HONMONO_DT_HF_REPO=honmonolabo/monodetector`
 - Your own update repo: `HONMONO_DT_MINER_HF_REPO=<you>/<name>` and write token `HONMONO_DT_MINER_HF_TOKEN`
-- Commercially cleared local training data under `HONMONO_DATA_ROOT` (`HONMONO_DT_COMMERCIAL_ONLY=1` default on mainnet 140)
+- All required full-size datasets for your chosen lane under `HONMONO_DATA_ROOT` (`HONMONO_DT_COMMERCIAL_ONLY=0` and `HONMONO_DT_REQUIRE_ALL_LANE_DATASETS=1` default on mainnet 140; run `honmono dt datasets-pull --include-large` and `python scripts/generate_commercial_corpora.py --root "$HONMONO_DATA_ROOT"`)
 - Admin allowlist approval before your hotkey can be paid
 
 ## Loop

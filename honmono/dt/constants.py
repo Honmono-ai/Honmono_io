@@ -91,6 +91,8 @@ DT_SLASH_MISS: Final[float] = _env_float("HONMONO_DT_SLASH_MISS", 0.75)
 DT_SLASH_INACTIVE: Final[float] = _env_float("HONMONO_DT_SLASH_INACTIVE", 0.25)
 # Optional peer subsample for scoring cost (0 = score all).
 DT_EVAL_SUBSAMPLE: Final[int] = _env_int("HONMONO_DT_EVAL_SUBSAMPLE", 0)
+# Parallel worker threads for pulling committed miner updates from Hugging Face.
+DT_DOWNLOAD_WORKERS: Final[int] = max(1, min(32, _env_int("HONMONO_DT_DOWNLOAD_WORKERS", 8)))
 # MCC drop allowed before rejecting a global candidate.
 DT_REGRESSION_EPS: Final[float] = _env_float("HONMONO_DT_REGRESSION_EPS", 0.05)
 # Trim fraction per side when aggregating (0 = keep all capped top-K paid updates; Review 6 Low).
@@ -118,8 +120,10 @@ DT_EVAL_THREADS: Final[int] = max(
     1, _env_int("HONMONO_DT_EVAL_THREADS", min(4, os.cpu_count() or 1)),
 )
 # Proof-of-compute sizing & soft-weight floor (V7: matches 512px training resolution).
+# Default 16 batches (8 per dataset & group = 32 pages) gives high honest pass rate
+# while driving wrong-label pass rate to 0%.
 DT_POC_SIZE: Final[int] = max(64, _env_int("HONMONO_DT_POC_SIZE", 512))
-DT_POC_BATCHES: Final[int] = max(1, _env_int("HONMONO_DT_POC_BATCHES", 4))
+DT_POC_BATCHES: Final[int] = max(1, _env_int("HONMONO_DT_POC_BATCHES", 16))
 DT_POC_FLOOR: Final[float] = max(0.0, min(1.0, _env_float("HONMONO_DT_POC_FLOOR", 0.25)))
 # Quorum stake fraction, active-reporting lookback, floor, and finalization margin (V2/F3).
 DT_QUORUM_STAKE_FRACTION: Final[float] = _env_float("HONMONO_DT_QUORUM_STAKE_FRACTION", 0.5)
@@ -230,6 +234,7 @@ def scoring_params_digest() -> str:
         "min_quorum_stake_fraction": round(float(DT_MIN_QUORUM_STAKE_FRACTION), 8),
         "holdout_n": int(DT_HOLDOUT_N),
         "holdout_size": int(DT_HOLDOUT_SIZE),
+        "eval_subsample": int(DT_EVAL_SUBSAMPLE),
         "require_all_lane_datasets": str(DT_REQUIRE_ALL_LANE_DATASETS).lower()
         in {"1", "true", "yes", "on"},
         "min_delta_norm": round(float(DT_MIN_DELTA_NORM), 8),

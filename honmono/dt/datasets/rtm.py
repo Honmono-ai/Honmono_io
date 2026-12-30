@@ -12,6 +12,7 @@ from honmono.dt.datasets.base import (
     list_images,
     mask_is_all_zero,
     parse_split_file,
+    resolve_split_dir,
 )
 from honmono.dt.datasets.types import Domain, ForgerySample, Split
 
@@ -33,6 +34,8 @@ class RtmLoader(DatasetLoader):
     def iter_samples(self, split: Split = Split.TRAIN) -> Iterable[ForgerySample]:
         assert self.root is not None
         base = self._split_root(split)
+        if base is None:
+            return
 
         images = next(
             (base / d for d in ("JPEGImages", "images", "img") if (base / d).is_dir()),
@@ -74,6 +77,12 @@ class RtmLoader(DatasetLoader):
                 )
             return
 
+        # If VOC-style train.txt exists at root and a non-train split file is absent, yield 0.
+        if split != Split.TRAIN and (
+            (base / "train.txt").is_file() or (self.root / "train.txt").is_file()
+        ):
+            return
+
         # No split file: walk images dir ONLY (never treat masks/ files as document images).
         for img in list_images(images):
             if is_mask_path(img, root=base):
@@ -98,16 +107,9 @@ class RtmLoader(DatasetLoader):
                 sample_id=img.stem,
             )
 
-    def _split_root(self, split: Split) -> Path:
+    def _split_root(self, split: Split) -> Path | None:
         assert self.root is not None
-        for name in (split.value, split.value.capitalize()):
-            cand = self.root / name
-            if cand.is_dir():
-                return cand
-        # If only test/ exists (legacy promotion), fall back cleanly rather than returning 0.
-        if split == Split.TRAIN and (self.root / "test").is_dir():
-            return self.root / "test"
-        return self.root
+        return resolve_split_dir(self.root, split)
 
 
 def _find_image(folder: Path, stem: str) -> Path | None:

@@ -105,9 +105,9 @@ HONMONO_DT_ALLOW_SYNTHETIC=0
 
 | Lane | Required full-size datasets (verified minimums) |
 |---|---|
-| `scan` (**6**) | `commercial_scan` (≥100), `aiforge_doc` (≥5,000), `aiforge_doc_v2` (≥2,000), `t_sroie` (≥1,200), `rtm` (≥2,500), `tamperflow` (≥1,800) |
-| `photo` (**4**) | `commercial_photo` (≥100), `tampered_ic13` (≥450), `rtm` (≥2,500), `realtext_v2` (≥10,000) |
-| `digital` (**5**) | `commercial_digital` (≥100), `realtext_v2` (≥10,000), `rtm` (≥2,500), `ostf` (≥500), `aiforge_doc` (≥5,000) |
+| `scan` (**6**) | `commercial_scan` (≥100), `aiforge_doc` (≥5,000), `aiforge_doc_v2` (≥2,000), `t_sroie` (≥1,200), `rtm` (≥10,000), `tamperflow` (≥1,800) |
+| `photo` (**4**) | `commercial_photo` (≥100), `tampered_ic13` (≥450), `rtm` (≥10,000), `realtext_v2` (≥10,000) |
+| `digital` (**5**) | `commercial_digital` (≥100), `realtext_v2` (≥10,000), `rtm` (≥10,000), `ostf` (≥500), `aiforge_doc` (≥5,000) |
 
 Always load `.env` into your shell first (`set -a; source .env; set +a`) and pass a **unique random `--seed`** for your generated commercial pack so your pages do not duplicate another miner's pages:
 
@@ -127,7 +127,7 @@ honmono dt datasets --lane photo
 honmono dt datasets --lane digital
 ```
 
-Training batches are automatically **50/50 class-balanced (authentic / forged)** across all datasets in the lane and windowed per put tick so full multi-dataset lanes stay fast and OOM-free.
+Training batches are automatically **50/50 class-balanced (authentic / forged)** with native `512×512` genuine crops mixed into training across all datasets in the lane, and windowed per put tick so full multi-dataset lanes stay fast and OOM-free. If upgrading from an older or interrupted download (including `--smoke`), re-run `honmono dt datasets-pull --include-large` — it resumes missing files and re-promotes clean `train/` and `test/` splits automatically.
 
 ### Step 5 — Verify readiness
 

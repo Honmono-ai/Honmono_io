@@ -12,6 +12,7 @@ from honmono.dt.datasets.base import (
     is_mask_path,
     list_images,
     mask_is_all_zero,
+    resolve_split_dir,
     sibling_mask,
 )
 from honmono.dt.datasets.types import Domain, ForgerySample, Split
@@ -82,7 +83,9 @@ class RealTextV2Loader(DatasetLoader):
 
     def iter_samples(self, split: Split = Split.TRAIN) -> Iterable[ForgerySample]:
         assert self.root is not None
-        base = self.root / split.value if (self.root / split.value).is_dir() else self.root
+        base = resolve_split_dir(self.root, split)
+        if base is None:
+            return
         image_root = base / "image" if (base / "image").is_dir() else (
             base / "images" if (base / "images").is_dir() else base
         )
@@ -98,24 +101,31 @@ class RealTextV2Loader(DatasetLoader):
             mask = mask_index.get(img.stem)
             if mask is None:
                 mask = sibling_mask(img, [mask_root] if mask_root.is_dir() else None)
-            if mask is not None and mask_is_all_zero(mask):
-                mask = None
 
             if img.stem in meta_labels:
+                # metadata.csv already provides authoritative ground-truth labels:
+                # skip opening thousands of 6-MP mask images to check for all-zero.
                 label = int(meta_labels[img.stem])
                 if label == 0:
                     mask = None
-            elif mask is not None:
-                label = 1
             else:
-                parent_low = str(img.parent).lower()
-                name_low = img.name.lower()
-                if "white" in parent_low or "pristine" in name_low or "authentic" in parent_low:
-                    label = 0
-                elif "black" in parent_low or "forged" in parent_low or "tampered" in parent_low:
+                if mask is not None and mask_is_all_zero(mask):
+                    mask = None
+                if mask is not None:
                     label = 1
                 else:
-                    label = 0
+                    parent_low = str(img.parent).lower()
+                    name_low = img.name.lower()
+                    if "white" in parent_low or "pristine" in name_low or "authentic" in parent_low:
+                        label = 0
+                    elif "black" in parent_low or "forged" in parent_low or "tampered" in parent_low:
+                        label = 1
+                    elif split == Split.TRAIN and not meta_labels:
+                        # Minimal train fixtures without metadata.csv keep maskless train pages as authentic.
+                        label = 0
+                    else:
+                        # Unlabeled splits (e.g. RealText-V2 test/) have no published labels -> skip!
+                        continue
 
             yield ForgerySample(
                 image=img,

@@ -135,7 +135,7 @@ DATASET_MIN_SAMPLES: dict[str, int] = {
     "t_sroie": 1200,
     "ostf": 500,
     "tampered_ic13": 450,
-    "rtm": 2500,
+    "rtm": 10000,
     "fantasyid": 100,
 }
 

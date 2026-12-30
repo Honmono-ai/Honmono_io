@@ -11,6 +11,7 @@ from honmono.dt.datasets.base import (
     is_mask_path,
     list_images,
     mask_is_all_zero,
+    resolve_split_dir,
     sibling_mask,
 )
 from honmono.dt.datasets.types import Domain, ForgerySample, Split
@@ -24,6 +25,8 @@ class OstfLoader(DatasetLoader):
     def iter_samples(self, split: Split = Split.TRAIN) -> Iterable[ForgerySample]:
         assert self.root is not None
         root = self._split_root(split)
+        if root is None:
+            return
         images = next(
             (root / d for d in ("images", "JPEGImages", "img") if (root / d).is_dir()),
             root,
@@ -53,12 +56,6 @@ class OstfLoader(DatasetLoader):
                 sample_id=img.stem,
             )
 
-    def _split_root(self, split: Split) -> Path:
+    def _split_root(self, split: Split) -> Path | None:
         assert self.root is not None
-        for name in (split.value, split.value.capitalize()):
-            cand = self.root / name
-            if cand.is_dir():
-                return cand
-        if split == Split.TRAIN and (self.root / "test").is_dir():
-            return self.root / "test"
-        return self.root
+        return resolve_split_dir(self.root, split)

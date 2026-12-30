@@ -7,7 +7,9 @@ import hashlib
 import logging
 import os
 import tempfile
+import time
 from collections.abc import Callable
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 from typing import Any
 
@@ -34,7 +36,9 @@ from honmono.dt.consensus import (
 from honmono.dt.constants import (
     DT_ACTIVE_VALIDATOR_LOOKBACK_WINDOWS,
     DT_CONSENSUS_FINALIZE_BLOCKS,
+    DT_DOWNLOAD_WORKERS,
     DT_EVAL_SUBSAMPLE,
+    DT_HOLDOUT_SECRET,
     DT_KEEP_ROUNDS,
     DT_MAX_TOP2_LAYER_ENERGY,
     DT_MERGE_QUORUM,
@@ -127,10 +131,17 @@ def _poc_for_update(
     uid_by_hotkey: dict[str, int] | None = None,
     allow_synthetic: bool = False,
     parent_loss_cache: dict[tuple, float] | None = None,
+    corpus_cache: dict[str, list] | None = None,
+    shard_batch_cache: dict[tuple, list] | None = None,
     require_all_datasets: bool = False,
 ) -> float:
-    """Loss-only PoC check on assigned vs secret random shard (per-dataset when mounted)."""
-    from honmono.dt.data import poc_batches_by_dataset_for_uid, poc_batches_for_uid
+    """Loss-only PoC check on assigned vs secret random shard (per-dataset when mounted).
+
+    Caches loaded corpus lists, decoded shard batches, and parent loss by
+    ``(shard_id, ds_name)`` so scaling to 100+ miners never recomputes the same
+    16 shards repeatedly.
+    """
+    from honmono.dt.data import poc_batches_by_dataset_for_uid, poc_batches_for_uid, poc_shards
 
     uid = _uid_for_hotkey(committing_hotkey, uid_by_hotkey)
     if uid < 0:
@@ -139,17 +150,22 @@ def _poc_for_update(
     if not uid_by_hotkey:
         return 1.0
     cache = parent_loss_cache if parent_loss_cache is not None else {}
+    assigned_id, random_id = poc_shards(
+        uid, global_state.round_index, secret=DT_HOLDOUT_SECRET,
+    )
     try:
         per_ds = poc_batches_by_dataset_for_uid(
             global_state.lane,
             uid=uid,
             round_index=global_state.round_index,
+            corpus_cache=corpus_cache,
+            shard_batch_cache=shard_batch_cache,
         )
         if len(per_ds) >= 2:
             passed = 0
             for ds_name, (a_batches, r_batches) in sorted(per_ds.items()):
-                a_key = (uid, ds_name, "assigned")
-                r_key = (uid, ds_name, "random")
+                a_key = (assigned_id, ds_name)
+                r_key = (random_id, ds_name)
                 if a_key not in cache:
                     cache[a_key] = mean_bce_for_weights(
                         global_state, global_state.weights, a_batches, device=device,
@@ -175,9 +191,10 @@ def _poc_for_update(
             uid=uid,
             round_index=global_state.round_index,
             allow_synthetic=allow_synthetic,
+            shard_batch_cache=shard_batch_cache,
         )
-        a_key = (uid, "assigned")
-        r_key = (uid, "random")
+        a_key = (assigned_id, "__mixed__")
+        r_key = (random_id, "__mixed__")
         if a_key not in cache:
             cache[a_key] = mean_bce_for_weights(
                 global_state, global_state.weights, assigned_batches, device=device,
@@ -778,23 +795,49 @@ def run_validator_window(
             expected_upd_bytes = (
                 parent_weights_path.stat().st_size if parent_weights_path.is_file() else None
             )
-            for hk, dt_entry in latest.items():
+            allowed_latest: list[tuple[str, Any]] = []
+            for hk, dt_entry in sorted(latest.items()):
                 if allowlist.active and not allowlist.permits(hk):
                     _mark_allow_blocked(hk)
                     continue
-                if dt_entry.repo:
-                    try:
-                        puller = hf if hf is not None else HfDtStore(store, repo=dt_entry.repo, token=None)
-                        puller.pull_update_from_repo(
-                            dt_entry.repo,
-                            lane.value,
-                            target_round,
-                            hk,
-                            expected_weights_bytes=expected_upd_bytes,
-                        )
-                    except Exception:  # noqa: BLE001
-                        download_failed.append(hk)
-                        continue
+                allowed_latest.append((hk, dt_entry))
+
+            # Pull committed updates from miner HF repos concurrently (scales to 100+ miners).
+            to_fetch = [(hk, dt_entry) for hk, dt_entry in allowed_latest if dt_entry.repo]
+            failed_downloads: set[str] = set()
+
+            def _pull_one(hk_name: str, entry: Any) -> tuple[str, bool]:
+                try:
+                    puller = hf if hf is not None else HfDtStore(store, repo=entry.repo, token=None)
+                    puller.pull_update_from_repo(
+                        entry.repo,
+                        lane.value,
+                        target_round,
+                        hk_name,
+                        expected_weights_bytes=expected_upd_bytes,
+                    )
+                    return hk_name, True
+                except Exception:  # noqa: BLE001
+                    return hk_name, False
+
+            if len(to_fetch) > 1 and int(DT_DOWNLOAD_WORKERS) > 1:
+                workers = min(int(DT_DOWNLOAD_WORKERS), len(to_fetch))
+                with ThreadPoolExecutor(max_workers=workers) as pool:
+                    futures = [pool.submit(_pull_one, hk, entry) for hk, entry in to_fetch]
+                    for fut in as_completed(futures):
+                        hk_done, ok = fut.result()
+                        if not ok:
+                            failed_downloads.add(hk_done)
+            else:
+                for hk, entry in to_fetch:
+                    hk_done, ok = _pull_one(hk, entry)
+                    if not ok:
+                        failed_downloads.add(hk_done)
+
+            for hk, dt_entry in allowed_latest:
+                if hk in failed_downloads:
+                    download_failed.append(hk)
+                    continue
                 local = store._update_dir(lane.value, target_round, hk)  # noqa: SLF001
                 if not Path(local).is_dir():
                     download_failed.append(hk)
@@ -858,13 +901,6 @@ def run_validator_window(
                 malformed_registered.append(commit_hk)
             continue
         loaded_pairs.append((commit_hk, upd))
-
-    # Optional deterministic peer subsample for scoring cost at scale (V8).
-    if DT_EVAL_SUBSAMPLE > 0 and len(loaded_pairs) > DT_EVAL_SUBSAMPLE:
-        import random as _random
-
-        rng = _random.Random(int(target_round) * 1_000_003 + int(widx))
-        loaded_pairs = rng.sample(loaded_pairs, int(DT_EVAL_SUBSAMPLE))
 
     from honmono.dt.constants import DT_ALLOW_SYNTHETIC_HOLDOUT
 
@@ -932,6 +968,16 @@ def run_validator_window(
             eligible_pairs.append((commit_hk, upd))
         loaded_pairs = eligible_pairs
 
+    # Optional deterministic peer subsample AFTER zero-cost pre-evaluation gates (V8):
+    # ensures incomplete/smoke/low-capacity spammers never waste subsample evaluation slots.
+    if DT_EVAL_SUBSAMPLE > 0 and len(loaded_pairs) > DT_EVAL_SUBSAMPLE:
+        import random as _random
+
+        loaded_pairs = sorted(loaded_pairs, key=lambda pair: pair[0])
+        rng = _random.Random(int(target_round) * 1_000_003 + int(widx))
+        loaded_pairs = rng.sample(loaded_pairs, int(DT_EVAL_SUBSAMPLE))
+
+    eval_t0 = time.monotonic()
     use_slice_scoring = bool(holdout_slices and len(holdout_slices) >= 2)
     # V8: Evaluate parent θ ONCE per window and reuse across every miner update.
     parent_metrics = (
@@ -945,6 +991,10 @@ def run_validator_window(
         else None
     )
     poc_parent_cache: dict[tuple, float] = {}
+    poc_corpus_cache: dict[str, list] = {}
+    poc_shard_batch_cache: dict[tuple, list] = {}
+    poc_ran = 0
+    poc_skipped_zero = 0
 
     scores: list[ContributionScore] = []
     score_map: dict[str, float] = {}
@@ -985,25 +1035,47 @@ def run_validator_window(
         scores.append(scored)
         scored_pairs.append((commit_hk, update))
         sync_scores[commit_hk] = _sync_for_update(global_state, update)
-        poc_val = _poc_for_update(
-            global_state,
-            update,
-            committing_hotkey=commit_hk,
-            device=device,
-            uid_by_hotkey=uids,
-            allow_synthetic=poc_allow_synth,
-            parent_loss_cache=poc_parent_cache,
-            require_all_datasets=enforce_all_datasets,
-        )
-        poc_scores[commit_hk] = poc_val
-        # Fold PoC directly into score_map BEFORE consensus receipt & agreed_shares so
-        # multi-validator signed_shares_map NEVER pays miners who failed Proof-of-Compute.
-        if float(scored.score) > 0.0 and float(poc_val) < 0.5:
-            score_map[commit_hk] = (
-                0.0 if enforce_all_datasets else float(scored.score) * poc_weight(poc_val)
-            )
-        else:
+        if float(scored.score) <= 0.0:
+            # Skip PoC forward passes for miners that already failed holdout (score <= 0).
+            poc_skipped_zero += 1
+            poc_scores[commit_hk] = 1.0
             score_map[commit_hk] = scored.score
+        else:
+            poc_ran += 1
+            poc_val = _poc_for_update(
+                global_state,
+                update,
+                committing_hotkey=commit_hk,
+                device=device,
+                uid_by_hotkey=uids,
+                allow_synthetic=poc_allow_synth,
+                parent_loss_cache=poc_parent_cache,
+                corpus_cache=poc_corpus_cache,
+                shard_batch_cache=poc_shard_batch_cache,
+                require_all_datasets=enforce_all_datasets,
+            )
+            poc_scores[commit_hk] = poc_val
+            # Fold PoC directly into score_map BEFORE consensus receipt & agreed_shares so
+            # multi-validator signed_shares_map NEVER pays miners who failed Proof-of-Compute.
+            if float(poc_val) < 0.5:
+                score_map[commit_hk] = (
+                    0.0 if enforce_all_datasets else float(scored.score) * poc_weight(poc_val)
+                )
+            else:
+                score_map[commit_hk] = scored.score
+
+    if scored_pairs:
+        eval_elapsed = time.monotonic() - eval_t0
+        log.info(
+            "scored %d miners lane=%s r%d in %.2fs (poc_ran=%d poc_skipped_zero=%d cached_shards=%d)",
+            len(scored_pairs),
+            lane.value,
+            target_round,
+            eval_elapsed,
+            poc_ran,
+            poc_skipped_zero,
+            len(poc_parent_cache),
+        )
 
     registered, unreg_blocked = filter_registered(
         list(score_map), None if uid_by_hotkey is None else uids,

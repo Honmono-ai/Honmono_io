@@ -9,7 +9,7 @@ datasets pulled from Hugging Face** (not Google Drive).
 
 > **Mandatory full-lane & anti-gaming rules (`HONMONO_DT_REQUIRE_ALL_LANE_DATASETS=1`):**
 > A miner MUST mount and train at full capacity on **every required full-size dataset for their chosen lane** (do **not** use `--smoke` for live mining):
-> - **Full dataset sizes enforced:** Every dataset must meet its verified minimum sample count (`commercial_* >= 100`, `aiforge_doc >= 5,000`, `aiforge_doc_v2 >= 2,000`, `realtext_v2 >= 10,000`, `tamperflow >= 1,800`, `t_sroie >= 1,200`, `ostf >= 500`, `tampered_ic13 >= 450`, `rtm >= 2,500`).
+> - **Full dataset sizes enforced:** Every dataset must meet its verified minimum sample count (`commercial_* >= 100`, `aiforge_doc >= 5,000`, `aiforge_doc_v2 >= 2,000`, `realtext_v2 >= 10,000`, `tamperflow >= 1,800`, `t_sroie >= 1,200`, `ostf >= 500`, `tampered_ic13 >= 450`, `rtm >= 10,000`).
 > - **Pre-evaluation gate (0 evaluation, 0 reward):** Validators verify `manifest.json` (all required lane datasets, full `dataset_counts`, `train_steps >= 20`) AND delta capacity (`delta_norm >= 1e-4`, `>= 50%` of trainable model layers updated — blocking frozen-backbone / head-only gaming) **before** evaluating the model.
 > - **Ungameable holdout & PoC verification:** Validators score across **every dataset slice independently using Harmonic Mean** (any slice failing BCE, MCC, Balanced Accuracy, or False Alarm Rate zeros the score) and verify per-dataset assigned-vs-random Proof-of-Compute.
 

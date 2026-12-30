@@ -290,6 +290,7 @@ def training_batches_for_miner_with_meta(
             seed=seed,
             include_masks=include_masks,
             shuffle=False,
+            authentic_crop_frac=0.25,
         )
         if batches:
             return batches, tuple(sorted(groups.keys())), counts, fingerprints
@@ -403,10 +404,15 @@ def poc_batches_by_dataset_for_uid(
     batch_size: int = 4,
     size: int | None = None,
     n_batches_per_dataset: int | None = None,
+    corpus_cache: dict[str, list] | None = None,
+    shard_batch_cache: dict[tuple, list] | None = None,
 ) -> dict[str, tuple[list[tuple[torch.Tensor, torch.Tensor]], list[tuple[torch.Tensor, torch.Tensor]]]]:
     """Return ``{dataset: (assigned_batches, random_batches)}`` per mounted lane dataset.
 
     Prevents a single huge corpus from dominating PoC and hiding skipped datasets.
+    Optional ``corpus_cache`` and ``shard_batch_cache`` let a validator reuse both
+    corpus metadata and decoded shard tensors across all miners in a window
+    (at most 16 shards exist regardless of whether 10 or 1,000 miners submit).
     """
     from honmono.dt.constants import DT_HOLDOUT_SECRET, DT_POC_BATCHES, DT_POC_SIZE
     from honmono.dt.datasets import LANE_CORPORA, Split, load_corpus
@@ -423,25 +429,34 @@ def poc_batches_by_dataset_for_uid(
     if strict_comm:
         names = [n for n in names if corpus_commercial_ok(n)]
 
+    def _get_shard_batches(name: str, samples: list, shard_id: int) -> list:
+        key = (name, int(shard_id), int(round_index), int(batch_size), int(eff_size), int(eff_batches))
+        if shard_batch_cache is not None and key in shard_batch_cache:
+            return shard_batch_cache[key]
+        items = _shard_samples(samples, shard=shard_id, n_shards=16)
+        batches = batches_from_items(
+            items,
+            batch_size=batch_size,
+            size=eff_size,
+            seed=int(shard_id) * 10_007 + int(round_index),
+            max_batches=eff_batches,
+        )[:eff_batches]
+        if shard_batch_cache is not None:
+            shard_batch_cache[key] = batches
+        return batches
+
     out: dict[str, tuple[list[tuple[torch.Tensor, torch.Tensor]], list[tuple[torch.Tensor, torch.Tensor]]]] = {}
     for name in names:
-        samples = load_corpus(name, Split.TRAIN)
+        if corpus_cache is not None:
+            if name not in corpus_cache:
+                corpus_cache[name] = load_corpus(name, Split.TRAIN)
+            samples = corpus_cache[name]
+        else:
+            samples = load_corpus(name, Split.TRAIN)
         if not samples:
             continue
-        a_items = _shard_samples(samples, shard=assigned_id, n_shards=16)
-        r_items = _shard_samples(samples, shard=random_id, n_shards=16)
-        a_batches = batches_from_items(
-            a_items,
-            batch_size=batch_size,
-            size=eff_size,
-            seed=assigned_id * 10_007 + int(round_index),
-        )[:eff_batches]
-        r_batches = batches_from_items(
-            r_items,
-            batch_size=batch_size,
-            size=eff_size,
-            seed=random_id * 10_007 + int(round_index) + 1,
-        )[:eff_batches]
+        a_batches = _get_shard_batches(name, samples, assigned_id)
+        r_batches = _get_shard_batches(name, samples, random_id)
         if a_batches and r_batches:
             out[name] = (a_batches, r_batches)
     return out
@@ -456,6 +471,7 @@ def poc_batches_for_uid(
     size: int | None = None,
     n_batches: int | None = None,
     allow_synthetic: bool = False,
+    shard_batch_cache: dict[tuple, list] | None = None,
 ) -> tuple[list[tuple[torch.Tensor, torch.Tensor]], list[tuple[torch.Tensor, torch.Tensor]], str]:
     """Return ``(assigned_batches, random_batches, source)`` for Templar-style PoC (V7)."""
     from honmono.dt.constants import DT_HOLDOUT_SECRET, DT_POC_BATCHES, DT_POC_SIZE
@@ -463,20 +479,25 @@ def poc_batches_for_uid(
     eff_size = int(DT_POC_SIZE if size is None else size)
     eff_batches = max(1, int(DT_POC_BATCHES if n_batches is None else n_batches))
     assigned_id, random_id = poc_shards(uid, round_index, secret=DT_HOLDOUT_SECRET)
-    assigned_items = items_for_shard(lane, shard=assigned_id, round_index=round_index)
-    random_items = items_for_shard(lane, shard=random_id, round_index=round_index)
-    assigned = batches_from_items(
-        assigned_items,
-        batch_size=batch_size,
-        size=eff_size,
-        seed=assigned_id * 10_007 + int(round_index),
-    )[:eff_batches]
-    random_b = batches_from_items(
-        random_items,
-        batch_size=batch_size,
-        size=eff_size,
-        seed=random_id * 10_007 + int(round_index) + 1,
-    )[:eff_batches]
+
+    def _get_mixed_shard(shard_id: int) -> list:
+        key = ("__mixed__", Lane.parse(lane).value, int(shard_id), int(round_index), int(batch_size), int(eff_size), int(eff_batches))
+        if shard_batch_cache is not None and key in shard_batch_cache:
+            return shard_batch_cache[key]
+        shard_items = items_for_shard(lane, shard=shard_id, round_index=round_index)
+        batches = batches_from_items(
+            shard_items,
+            batch_size=batch_size,
+            size=eff_size,
+            seed=int(shard_id) * 10_007 + int(round_index),
+            max_batches=eff_batches,
+        )[:eff_batches]
+        if shard_batch_cache is not None:
+            shard_batch_cache[key] = batches
+        return batches
+
+    assigned = _get_mixed_shard(assigned_id)
+    random_b = _get_mixed_shard(random_id)
     if assigned and random_b:
         return assigned, random_b, "real"
     if not allow_synthetic:
@@ -553,11 +574,40 @@ def _load_mask_tensor(item: TrainItem, size: int) -> torch.Tensor | None:
         return None
 
 
-def _load_item_tensor(item: TrainItem, size: int) -> torch.Tensor | None:
+def _native_crop(image, size: int, rng: random.Random):
+    """Extract a native ``size x size`` crop biased toward textured/text-rich regions."""
+    from PIL import ImageStat
+
+    max_x = image.width - size
+    max_y = image.height - size
+    if max_x <= 0 and max_y <= 0:
+        return image.crop((0, 0, size, size))
+    best_crop = None
+    best_score = -1.0
+    for _ in range(3):
+        x0 = rng.randint(0, max_x) if max_x > 0 else 0
+        y0 = rng.randint(0, max_y) if max_y > 0 else 0
+        cand = image.crop((x0, y0, x0 + size, y0 + size))
+        std = ImageStat.Stat(cand).stddev
+        score = sum(std) / max(1, len(std))
+        if score > best_score:
+            best_score = score
+            best_crop = cand
+    return best_crop if best_crop is not None else image.crop((0, 0, size, size))
+
+
+def _load_item_tensor(
+    item: TrainItem,
+    size: int,
+    *,
+    crop_rng: random.Random | None = None,
+) -> torch.Tensor | None:
     """Load one TrainItem image as uint8 CHW ``(3, size, size)``.
 
-    Uses PIL; falls back to ``None`` if vision deps fail (caller skips).
-    Prefer ``honmono.media.page`` decode for PDFs when available.
+    When ``crop_rng`` is supplied and the source image is at least ``size x size``,
+    extracts a native ``size x size`` crop instead of downscaling the full page
+    (supplies genuine 512x512 crops alongside forged Doc-Protocol crops so models
+    do not learn a shortcut that every crop is forged).
     """
     try:
         from PIL import Image
@@ -576,7 +626,10 @@ def _load_item_tensor(item: TrainItem, size: int) -> torch.Tensor | None:
             with Image.open(path) as opened:
                 opened.load()
                 image = opened.convert("RGB")
-        image = image.resize((size, size), Image.Resampling.BILINEAR)
+        if crop_rng is not None and image.width >= size and image.height >= size:
+            image = _native_crop(image, size, crop_rng)
+        else:
+            image = image.resize((size, size), Image.Resampling.BILINEAR)
         import numpy as np
 
         arr = torch.from_numpy(np.asarray(image, dtype=np.uint8).copy())
@@ -594,13 +647,18 @@ def batches_from_items(
     seed: int = 0,
     include_masks: bool = False,
     shuffle: bool = True,
+    max_batches: int | None = None,
+    authentic_crop_frac: float = 0.0,
 ) -> list[tuple]:
     """Load images via PIL/torch into ``(pixels uint8 NCHW, labels float)`` batches.
 
     When ``include_masks`` is set, each batch is
     ``(pixels, labels, masks NxHxW, has_mask N)`` so D15 can score location.
-    Items that fail to load are skipped. If torch vision / PIL load fails for
-    every item, returns an empty list (callers should fall back to synthetic).
+    When ``max_batches`` is set, stops decoding images as soon as
+    ``max_batches * batch_size`` valid pages have been loaded.
+    When ``authentic_crop_frac > 0``, deterministically loads that fraction of
+    authentic (``label == 0``) high-res pages as native ``size x size`` crops
+    so training batches include genuine crops alongside forged 512x512 crops.
     """
     if batch_size < 1:
         raise ValueError("batch_size must be >= 1")
@@ -609,12 +667,26 @@ def batches_from_items(
         rng = random.Random(int(seed))
         rng.shuffle(ordered)
 
+    max_items = (
+        int(max_batches) * int(batch_size)
+        if (max_batches is not None and int(max_batches) > 0)
+        else None
+    )
+    crop_frac = max(0.0, min(1.0, float(authentic_crop_frac)))
+    crop_rng = random.Random(int(seed) ^ 0x5A17C0DE) if crop_frac > 0.0 else None
+
     tensors: list[torch.Tensor] = []
     labels: list[float] = []
     masks: list[torch.Tensor] = []
     has_mask: list[float] = []
     for item in ordered:
-        tensor = _load_item_tensor(item, size)
+        if max_items is not None and len(tensors) >= max_items:
+            break
+        use_crop_rng = None
+        if crop_rng is not None and int(item.label) == 0:
+            if crop_rng.random() < crop_frac:
+                use_crop_rng = crop_rng
+        tensor = _load_item_tensor(item, size, crop_rng=use_crop_rng)
         if tensor is None:
             continue
         tensors.append(tensor)

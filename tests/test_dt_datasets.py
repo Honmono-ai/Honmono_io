@@ -314,7 +314,7 @@ def test_validator_skips_evaluation_for_incomplete_datasets(tmp_path: Path, monk
     full_photo_counts = {
         "commercial_photo": 128,
         "tampered_ic13": 589,
-        "rtm": 3444,
+        "rtm": 13979,
         "realtext_v2": 13500,
     }
     # Miner A: missing datasets.
@@ -334,7 +334,7 @@ def test_validator_skips_evaluation_for_incomplete_datasets(tmp_path: Path, monk
         dataset_counts={
             "commercial_photo": 128,
             "tampered_ic13": 589,
-            "rtm": 3444,
+            "rtm": 13979,
             "realtext_v2": 50,  # undersized! (<10000)
         },
     )
@@ -552,7 +552,7 @@ def test_redteam_six_security_fixes(tmp_path: Path, monkeypatch):
     full_photo_counts = {
         "commercial_photo": 128,
         "tampered_ic13": 589,
-        "rtm": 3444,
+        "rtm": 13979,
         "realtext_v2": 13500,
     }
     full_ds = required_datasets_for_lane(Lane.PHOTO)
@@ -810,3 +810,337 @@ def test_label_fixes_realtext_rtm_doc_protocol_and_class_balance(tmp_path: Path)
     for i in range(0, len(labels) - 3, 4):
         chunk = labels[i : i + 4]
         assert chunk.count(0) == 2 and chunk.count(1) == 2
+
+
+def test_perf_mask_cache_metadata_skip_and_max_batches(tmp_path: Path, monkeypatch):
+    import honmono.dt.data as data_mod
+    import honmono.dt.datasets.base as base_mod
+    import honmono.dt.datasets.realtext_v2 as rtv2_mod
+    from honmono.dt.constants import DT_POC_BATCHES
+    from honmono.dt.data import batches_from_items
+    from honmono.dt.datasets.base import _mask_is_all_zero_cached, mask_is_all_zero
+    from honmono.dt.datasets.realtext_v2 import RealTextV2Loader
+    from honmono.starter.common import TrainItem
+
+    # Default DT_POC_BATCHES raised from 4 -> 16 (32 pages per dataset & group).
+    assert DT_POC_BATCHES >= 16
+
+    # 1) mask_is_all_zero is cached so repeated checks open the mask file only once.
+    _mask_is_all_zero_cached.cache_clear()
+    mask_path = tmp_path / "m1.png"
+    _mask(mask_path, True)
+    assert mask_is_all_zero(mask_path) is False
+    info_1 = _mask_is_all_zero_cached.cache_info()
+    assert mask_is_all_zero(mask_path) is False
+    info_2 = _mask_is_all_zero_cached.cache_info()
+    assert info_2.hits == info_1.hits + 1
+
+    # 2) RealText-V2 skips calling mask_is_all_zero when metadata.csv provides the label.
+    rt_root = tmp_path / "rt"
+    _rgb(rt_root / "train" / "image" / "part000" / "s1.jpg", (20, 20, 20))
+    _mask(rt_root / "train" / "mask" / "part000" / "s1_mask.png", True)
+    (rt_root / "metadata.csv").write_text(
+        "sample_id,type,image_file,mask_file,has_mask\n"
+        "s1,black,s1.jpg,s1_mask.png,True\n",
+        encoding="utf-8",
+    )
+    calls = {"n": 0}
+
+    def _boom(_path):
+        calls["n"] += 1
+        return base_mod.mask_is_all_zero(_path)
+
+    monkeypatch.setattr(rtv2_mod, "mask_is_all_zero", _boom)
+    samples = RealTextV2Loader(rt_root).load(Split.TRAIN)
+    assert len(samples) == 1 and samples[0].label == 1 and samples[0].mask is not None
+    assert calls["n"] == 0
+
+    # 3) batches_from_items(max_batches=...) stops decoding images early.
+    items: list[TrainItem] = []
+    for i in range(20):
+        p = tmp_path / "imgs" / f"i{i}.png"
+        _rgb(p, (i * 10 % 255, 100, 100))
+        items.append(TrainItem(p, i % 2))
+    decoded = {"n": 0}
+    orig_load = data_mod._load_item_tensor
+
+    def _spy_load(*args, **kwargs):
+        decoded["n"] += 1
+        return orig_load(*args, **kwargs)
+
+    monkeypatch.setattr(data_mod, "_load_item_tensor", _spy_load)
+    batches = batches_from_items(items, batch_size=4, size=32, seed=1, max_batches=2)
+    assert len(batches) == 2
+    assert decoded["n"] == 8
+
+
+def test_pull_corpus_completion_marker_and_rtm_minimum(tmp_path: Path, monkeypatch):
+    import sys
+    import types
+
+    from honmono.dt.datasets.hf_pull import _COMPLETE_MARKER, pull_corpus
+    from honmono.dt.datasets.registry import DATASET_MIN_SAMPLES
+
+    # RTM minimum raised to 10,000 so legacy 3,444-page test-only downloads are rejected.
+    assert DATASET_MIN_SAMPLES["rtm"] == 10000
+
+    monkeypatch.setenv("HONMONO_DT_COMMERCIAL_ONLY", "0")
+    data = tmp_path / "data"
+    monkeypatch.setenv("HONMONO_DATA_ROOT", str(data))
+    rt = data / "realtext_v2"
+    # Simulate an interrupted/partial download with NO completion marker.
+    _rgb(rt / "train" / "image" / "part000" / "x.jpg")
+
+    dl_calls: list[dict] = []
+
+    def _fake_snapshot_download(**kwargs):
+        dl_calls.append(kwargs)
+        local_dir = Path(kwargs["local_dir"])
+        _rgb(local_dir / "train" / "image" / "part000" / "x.jpg")
+        _mask(local_dir / "train" / "mask" / "part000" / "x_mask.png", True)
+        _rgb(local_dir / "train" / "image" / "part002" / "y.png")
+        return str(local_dir)
+
+    fake_hub = types.ModuleType("huggingface_hub")
+    fake_hub.snapshot_download = _fake_snapshot_download
+    fake_hub.hf_hub_download = lambda **kw: ""
+    monkeypatch.setitem(sys.modules, "huggingface_hub", fake_hub)
+
+    # 1) Partial folder without marker MUST resume (NOT return "cached").
+    rep1 = pull_corpus("realtext_v2", dest_root=data, smoke=True)
+    assert rep1["status"] == "downloaded"
+    assert len(dl_calls) == 1
+    assert (rt / _COMPLETE_MARKER).is_file()
+
+    # 2) Repeating smoke pull returns "cached".
+    rep2 = pull_corpus("realtext_v2", dest_root=data, smoke=True)
+    assert rep2["status"] == "cached"
+    assert len(dl_calls) == 1
+
+    # 3) Upgrading from --smoke to full pull MUST NOT return "cached" — it resumes full download!
+    rep3 = pull_corpus("realtext_v2", dest_root=data, smoke=False)
+    assert rep3["status"] == "downloaded"
+    assert len(dl_calls) == 2
+    assert "allow_patterns" not in dl_calls[-1]
+
+    # 4) Subsequent full pull returns "cached".
+    rep4 = pull_corpus("realtext_v2", dest_root=data, smoke=False)
+    assert rep4["status"] == "cached"
+    assert len(dl_calls) == 2
+
+
+def test_authentic_native_crops_break_crop_equals_forged_shortcut(tmp_path: Path):
+    import numpy as np
+
+    from honmono.dt.data import batches_from_items
+    from honmono.starter.common import TrainItem
+
+    # Create a 128x128 authentic image with a sharp 2px checkerboard in the top-left
+    # and uniform gray elsewhere. A full resize to 32x32 blurs the checkerboard toward ~127,
+    # while a native 32x32 crop preserves exact 0 and 255 pixel values!
+    arr = np.full((128, 128, 3), 128, dtype=np.uint8)
+    for y in range(64):
+        for x in range(64):
+            val = 255 if ((x // 2 + y // 2) % 2 == 0) else 0
+            arr[y, x] = (val, val, val)
+    img_path = tmp_path / "hi_res_auth.png"
+    Image.fromarray(arr, mode="RGB").save(img_path)
+
+    items = [TrainItem(img_path, 0) for _ in range(4)]
+    resized_batches = batches_from_items(
+        items, batch_size=4, size=32, seed=7, shuffle=False, authentic_crop_frac=0.0,
+    )
+    cropped_batches = batches_from_items(
+        items, batch_size=4, size=32, seed=7, shuffle=False, authentic_crop_frac=1.0,
+    )
+    resized_px = resized_batches[0][0]
+    cropped_px = cropped_batches[0][0]
+    assert cropped_px.shape == (4, 3, 32, 32)
+    # Native crop preserves crisp 0/255 contrast (much higher std than downscaled full page).
+    assert float(cropped_px.float().std()) > float(resized_px.float().std()) + 10.0
+
+
+def test_missing_splits_and_unlabeled_realtext_test_return_empty(tmp_path: Path):
+    from honmono.dt.datasets.ic13 import TamperedIc13Loader
+    from honmono.dt.datasets.ostf import OstfLoader
+    from honmono.dt.datasets.realtext_v2 import RealTextV2Loader
+    from honmono.dt.datasets.rtm import RtmLoader
+    from honmono.dt.datasets.tsroie import TSroieLoader
+
+    # 1) Doc-Protocol datasets with train/ + test/ MUST yield 0 for val and holdout!
+    for loader_cls, name in (
+        (RtmLoader, "rtm"),
+        (TSroieLoader, "t_sroie"),
+        (OstfLoader, "ostf"),
+        (TamperedIc13Loader, "tampered_ic13"),
+    ):
+        root = tmp_path / name
+        _rgb(root / "train" / "images" / "tr1.jpg")
+        _mask(root / "train" / "masks" / "tr1.png", True)
+        _rgb(root / "test" / "images" / "te1.jpg")
+        _mask(root / "test" / "masks" / "te1.png", True)
+
+        loader = loader_cls(root)
+        assert len(loader.load(Split.TRAIN)) == 1
+        assert len(loader.load(Split.TEST)) == 1
+        assert loader.load(Split.VAL) == []
+        assert loader.load(Split.HOLDOUT) == []
+
+    # 2) RealText-V2: val/holdout yield 0, AND unlabeled test/ yields 0 (never falsely authentic!).
+    rt = tmp_path / "realtext_v2"
+    _rgb(rt / "train" / "image" / "part000" / "tr_f.jpg")
+    _mask(rt / "train" / "mask" / "part000" / "tr_f_mask.png", True)
+    _rgb(rt / "train" / "image" / "part002" / "tr_a.png")
+    _rgb(rt / "test" / "image" / "part000" / "unlabeled_test_001.jpg")
+    (rt / "metadata.csv").write_text(
+        "sample_id,type,image_file,mask_file,has_mask\n"
+        "tr_f,black,tr_f.jpg,tr_f_mask.png,True\n"
+        "tr_a,white,tr_a.png,,False\n",
+        encoding="utf-8",
+    )
+    rt_loader = RealTextV2Loader(rt)
+    assert len(rt_loader.load(Split.TRAIN)) == 2
+    assert rt_loader.load(Split.TEST) == []
+    assert rt_loader.load(Split.VAL) == []
+    assert rt_loader.load(Split.HOLDOUT) == []
+
+
+def test_scaling_skip_poc_on_zero_shard_cache_and_post_gate_subsample(tmp_path: Path, monkeypatch):
+    import honmono.dt.constants as const_mod
+    import honmono.dt.data as data_mod
+    import honmono.dt.datasets as ds_mod
+    import honmono.dt.validator_loop as vloop
+    from honmono.dt.data import assign_shard, poc_batches_by_dataset_for_uid, synthetic_task_batches
+    from honmono.dt.datasets.registry import required_datasets_for_lane
+    from honmono.dt.score import ContributionScore
+    from honmono.dt.state import init_global
+    from honmono.dt.store import FileStore
+    from honmono.dt.train_local import train_local
+    from honmono.dt.windows import WindowConfig
+
+    # 1) scoring_params_digest binds eval_subsample.
+    base_digest = const_mod.scoring_params_digest()
+    monkeypatch.setattr(const_mod, "DT_EVAL_SUBSAMPLE", 25)
+    assert const_mod.scoring_params_digest() != base_digest
+    monkeypatch.setattr(const_mod, "DT_EVAL_SUBSAMPLE", 0)
+
+    # 2) Shard-level PoC cache: two UIDs sharing the same shard decode & walk corpus only once!
+    data = tmp_path / "corpora"
+    for i in range(40):
+        _rgb(data / "commercial" / "photo" / "authentic" / f"ca{i}.png")
+        _rgb(data / "tampered_ic13" / "authentic" / f"ic{i}.jpg")
+        _rgb(data / "rtm" / "train" / "images" / f"rtm{i}.jpg")
+        _mask(data / "rtm" / "train" / "masks" / f"rtm{i}.png", True)
+        _rgb(data / "realtext_v2" / "train" / "image" / "part002" / f"rt{i}.png")
+    monkeypatch.setenv("HONMONO_DATA_ROOT", str(data))
+    monkeypatch.setenv("HONMONO_DT_COMMERCIAL_ONLY", "0")
+
+    # Find two distinct UIDs that map to the same assigned shard for round 0.
+    uid1 = 1
+    target_shard = assign_shard(uid1, 0)
+    uid2 = next(u for u in range(2, 200) if assign_shard(u, 0) == target_shard)
+
+    load_calls = {"n": 0}
+    orig_load_corpus = ds_mod.load_corpus
+
+    def _spy_load_corpus(name, split=Split.TRAIN):
+        load_calls["n"] += 1
+        return orig_load_corpus(name, split)
+
+    monkeypatch.setattr(ds_mod, "load_corpus", _spy_load_corpus)
+    corpus_cache: dict[str, list] = {}
+    shard_cache: dict[tuple, list] = {}
+    p1 = poc_batches_by_dataset_for_uid(
+        Lane.PHOTO, uid=uid1, round_index=0, size=32, n_batches_per_dataset=1,
+        corpus_cache=corpus_cache, shard_batch_cache=shard_cache,
+    )
+    first_loads = load_calls["n"]
+    p2 = poc_batches_by_dataset_for_uid(
+        Lane.PHOTO, uid=uid2, round_index=0, size=32, n_batches_per_dataset=1,
+        corpus_cache=corpus_cache, shard_batch_cache=shard_cache,
+    )
+    assert first_loads == len(ds_mod.LANE_CORPORA[Lane.PHOTO])
+    assert load_calls["n"] == first_loads  # zero extra disk walks for second miner!
+    # Assigned shard tensors are reused directly (same cached list object!).
+    assert p1["rtm"][0] is p2["rtm"][0]
+
+    # 3) Skip PoC for score <= 0 AND subsample AFTER incomplete-dataset gate!
+    monkeypatch.setenv("HONMONO_DT_BACKBONE", "starter")
+    monkeypatch.setenv("HONMONO_ALLOWLIST_MODE", "open")
+    monkeypatch.delenv("HONMONO_DT_ALLOW_SMALL_DATASETS", raising=False)
+    monkeypatch.setattr(vloop, "DT_EVAL_SUBSAMPLE", 2)
+
+    import torch
+
+    from honmono.dt.update import save_delta_update
+
+    store = FileStore(tmp_path / "store")
+    gstate = init_global(Lane.PHOTO, tmp_path / "seed", seed=13)
+    store.put_global(Lane.PHOTO.value, 0, tmp_path / "seed")
+    batches_good = synthetic_task_batches(Lane.PHOTO, n=4, batch=2, size=64, seed=42, signal_strength=0.9)
+    full_ds = required_datasets_for_lane(Lane.PHOTO)
+    full_counts = {
+        "commercial_photo": 128,
+        "tampered_ic13": 589,
+        "rtm": 13979,
+        "realtext_v2": 13500,
+    }
+    # 5 incomplete spam miners + 2 valid miners: subsample=2 MUST evaluate BOTH valid miners!
+    for i in range(5):
+        d = tmp_path / f"spam_{i}"
+        train_local(gstate, batches_good, out=d, hotkey=f"hk_spam_{i}", steps=20, datasets=["rtm"])
+        store.put_update(Lane.PHOTO.value, 0, f"hk_spam_{i}", d)
+
+    for hk, seed_val in (("hk_good", 101), ("hk_zero", 202)):
+        gen = torch.Generator().manual_seed(seed_val)
+        local_w = {}
+        for k, v in gstate.weights.items():
+            if v.is_floating_point() and not k.endswith(("running_mean", "running_var", "num_batches_tracked")):
+                noise = torch.randn(v.shape, generator=gen, dtype=torch.float32)
+                # Normalize each layer delta to equal L2 so all layers are active and top-2 energy is low.
+                noise = noise / (float(noise.norm().item()) + 1e-8) * 0.02
+                local_w[k] = v.float() + noise
+            else:
+                local_w[k] = v.clone()
+        d = tmp_path / hk
+        save_delta_update(
+            d,
+            global_state=gstate,
+            local=local_w,
+            hotkey=hk,
+            datasets=full_ds,
+            dataset_counts=full_counts,
+            train_steps=20,
+        )
+        store.put_update(Lane.PHOTO.value, 0, hk, d)
+
+    def _fake_score(_gs, upd, _hb, **kw):
+        hk = str(kw.get("hotkey_override") or upd.manifest.hotkey)
+        sc = 0.25 if hk == "hk_good" else 0.0
+        return ContributionScore(hk, sc, 0.70, 0.70 - sc)
+
+    poc_called: list[str] = []
+
+    def _spy_poc(_gs, _upd, **kw):
+        poc_called.append(str(kw.get("committing_hotkey")))
+        return 1.0
+
+    monkeypatch.setattr(vloop, "score_update", _fake_score)
+    monkeypatch.setattr(vloop, "_poc_for_update", _spy_poc)
+
+    cfg = WindowConfig(window_blocks=100, update_blocks=10, put_blocks=60, reveal_blocks=10)
+    rep = vloop.run_validator_window(
+        store=store,
+        lane=Lane.PHOTO,
+        block=85,
+        window_cfg=cfg,
+        peers_path=tmp_path / "peers.json",
+        holdout_batches=batches_good,
+        merge_quorum=1,
+        require_all_datasets=True,
+    )
+    # Post-gate subsample evaluated BOTH valid miners (none of the 5 spammers consumed a slot).
+    assert set(rep["scores"].keys()) == {"hk_good", "hk_zero"}
+    # PoC ran ONLY on hk_good (positive score) and was skipped for hk_zero!
+    assert poc_called == ["hk_good"]
+    assert rep["miner_outcomes"]["hk_zero"]["status"] == "non_positive_score"

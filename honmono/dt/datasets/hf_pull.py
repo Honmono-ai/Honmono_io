@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import logging
 import os
 import shutil
@@ -18,6 +19,65 @@ from honmono.dt.datasets.hf_catalog import (
 from honmono.dt.datasets.registry import data_root
 
 log = logging.getLogger("honmono.dt.datasets.hf_pull")
+
+_COMPLETE_MARKER = ".honmono_complete.json"
+_MARKER_SCHEMA_VERSION = 2
+_DOC_PROTOCOL_PROMOTED = ("rtm", "t_sroie", "ostf", "tampered_ic13")
+
+
+def _read_complete_marker(target: Path) -> dict[str, object] | None:
+    marker = target / _COMPLETE_MARKER
+    if not marker.is_file():
+        return None
+    try:
+        data = json.loads(marker.read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else None
+    except Exception:  # noqa: BLE001
+        return None
+
+
+def _write_complete_marker(corpus: HfCorpus, target: Path, *, smoke: bool) -> None:
+    payload = {
+        "corpus": corpus.name,
+        "repo_id": corpus.repo_id,
+        "revision": corpus.revision,
+        "smoke": bool(smoke),
+        "schema_version": _MARKER_SCHEMA_VERSION,
+    }
+    marker = target / _COMPLETE_MARKER
+    tmp = target / f"{_COMPLETE_MARKER}.tmp"
+    tmp.write_text(json.dumps(payload, sort_keys=True) + "\n", encoding="utf-8")
+    tmp.replace(marker)
+
+
+def _pull_is_complete(
+    corpus: HfCorpus,
+    target: Path,
+    *,
+    data_root_path: Path,
+    smoke: bool,
+) -> bool:
+    """True only when a valid completion marker proves the requested pull finished."""
+    if not target.is_dir() or not _snapshot_ready(corpus, target):
+        return False
+    marker = _read_complete_marker(target)
+    if marker is None:
+        return False
+    if marker.get("corpus") != corpus.name or marker.get("repo_id") != corpus.repo_id:
+        return False
+    if int(marker.get("schema_version") or 0) < _MARKER_SCHEMA_VERSION:
+        return False
+    if not smoke and bool(marker.get("smoke", True)):
+        # A previous --smoke pull must NEVER satisfy a full pull!
+        return False
+    if smoke and not _smoke_ready(corpus, target):
+        return False
+    if corpus.name == "doc_protocol":
+        for sub in _DOC_PROTOCOL_PROMOTED:
+            tr = data_root_path / sub / "train"
+            if not tr.is_dir() or not any(tr.iterdir()):
+                return False
+    return True
 
 
 def _token() -> str | None:
@@ -64,22 +124,8 @@ def pull_corpus(
         )
     root = ensure_data_root(dest_root)
     target = root / corpus.local_subdir
-    if target.is_dir() and (target / "data.parquet").is_file() and not force:
-        _postprocess_snapshot(corpus, target)
-        if _snapshot_ready(corpus, target):
-            return {
-                "name": name,
-                "repo_id": corpus.repo_id,
-                "status": "cached",
-                "path": str(target),
-            }
-    elif (
-        target.is_dir()
-        and _snapshot_ready(corpus, target)
-        and not force
-        and not (smoke and not _smoke_ready(corpus, target))
-    ):
-        # Still normalize parquet / aliases if a prior pull left raw HF layout.
+    if not force and _pull_is_complete(corpus, target, data_root_path=root, smoke=smoke):
+        # Still normalize parquet / aliases if needed.
         _postprocess_snapshot(corpus, target)
         return {
             "name": name,
@@ -117,9 +163,19 @@ def pull_corpus(
         target.mkdir(parents=True)
         _promote_doc_protocol(extract_dir, root, target)
         shutil.rmtree(extract_dir, ignore_errors=True)
+        _write_complete_marker(corpus, target, smoke=False)
     else:
         if target.exists() and force:
             shutil.rmtree(target)
+        # Clear any stale marker before resuming/pulling, and remove smoke TrainingSet symlink
+        # before a full AIForge pull so real TrainingSet files do not write into TestingSet.
+        stale_marker = target / _COMPLETE_MARKER
+        if stale_marker.exists():
+            stale_marker.unlink(missing_ok=True)
+        if not smoke and corpus.name.startswith("aiforge"):
+            training_link = target / "TrainingSet"
+            if training_link.is_symlink():
+                training_link.unlink()
         patterns = _smoke_patterns(corpus) if smoke else None
         cache_dir = target / ".hf-cache"
         kwargs: dict[str, object] = {
@@ -141,6 +197,7 @@ def pull_corpus(
                 f"{name} downloaded but is not usable yet; "
                 "FantasyID needs parquet materialization into train images"
             )
+        _write_complete_marker(corpus, target, smoke=smoke)
 
     return {
         "name": name,
@@ -225,7 +282,7 @@ def _snapshot_ready(corpus: HfCorpus, target: Path) -> bool:
         return train.is_dir() and (
             any(train.rglob("*.jpg")) or any(train.rglob("*.png"))
         )
-    ignore = {".cache", ".gitattributes", ".gitignore", "README.md"}
+    ignore = {".cache", ".gitattributes", ".gitignore", "README.md", _COMPLETE_MARKER}
     return any(child.name not in ignore for child in target.iterdir())
 
 
